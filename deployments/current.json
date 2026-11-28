@@ -1,0 +1,17 @@
+{
+  "as_of": "2026-11-29",
+  "workers": [
+    {
+      "name": "realme-camera-bridge",
+      "active_version": 92,
+      "rollback_version": 87,
+      "main_module_sha256": "acd67ba19073fb45771eb6bd2676780a822a67065b929db7cc6946ed6db96510"
+    },
+    {
+      "name": "realme-camera-tv",
+      "active_version": 4,
+      "main_module_sha256": "e275741a111f0ea8cf369f45de87280d9eadb11d5d6383db77835289399c9366"
+    }
+  ],
+  "tizen_app_version": "0.1.7"
+}

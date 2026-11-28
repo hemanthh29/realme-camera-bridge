@@ -7,7 +7,9 @@ import re
 import secrets
 import stat
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -19,6 +21,7 @@ ACCESS_FILE = SECURE_DIR / "cloudflare-access.json"
 SMARTTHINGS_FILE = SECURE_DIR / "smartthings-oauth.json"
 SMARTTHINGS_CALLBACK_FILE = SECURE_DIR / "smartthings-callback-oauth.json"
 OVERRIDES_FILE = SECURE_DIR / "cloudflare-overrides.json"
+TV_TEST_PEER_FILE = SECURE_DIR / "tv-controlled-peer.json"
 API_ROOT = "https://api.cloudflare.com/client/v4"
 
 
@@ -44,7 +47,7 @@ def require_private(path):
         raise DeployError(f"Set {path} permissions to 600 before deploying.")
 
 
-def runtime_secrets():
+def runtime_secrets(worker_name="realme-camera-bridge"):
     oauth = read_json(WORK / "oauth-config.json")
     cameras = read_json(WORK / "camera-config.json")
     smartthings = read_json(SMARTTHINGS_FILE)
@@ -56,6 +59,40 @@ def runtime_secrets():
     require_private(SMARTTHINGS_FILE)
     require_private(SMARTTHINGS_CALLBACK_FILE)
     require_private(OVERRIDES_FILE)
+
+    tv_test_peer = {"enabled": False}
+    if TV_TEST_PEER_FILE.exists():
+        tv_test_peer_file = read_json(TV_TEST_PEER_FILE)
+        require_private(TV_TEST_PEER_FILE)
+        expected_peer_keys = {
+            "TV_TEST_PEER_URL",
+            "TV_TEST_PEER_TOKEN",
+            "TV_TEST_PEER_DEVICE_ID",
+        }
+        if (not expected_peer_keys.issubset(tv_test_peer_file) or
+                set(tv_test_peer_file) - expected_peer_keys - {"TV_TEST_PEER_ALLOW_NON_TV"} or any(
+            not isinstance(tv_test_peer_file.get(key), str) or not tv_test_peer_file[key]
+            for key in expected_peer_keys
+        ) or ("TV_TEST_PEER_ALLOW_NON_TV" in tv_test_peer_file and
+              not isinstance(tv_test_peer_file["TV_TEST_PEER_ALLOW_NON_TV"], bool))):
+            raise DeployError(
+                "Temporary TV peer config must contain TV_TEST_PEER_URL, "
+                "TV_TEST_PEER_TOKEN, and TV_TEST_PEER_DEVICE_ID; "
+                "TV_TEST_PEER_ALLOW_NON_TV may optionally be a boolean."
+            )
+        peer_url = urllib.parse.urlsplit(tv_test_peer_file["TV_TEST_PEER_URL"])
+        if (peer_url.scheme != "https" or not peer_url.hostname or peer_url.username or
+                peer_url.password or peer_url.fragment):
+            raise DeployError("Temporary TV peer URL must be an HTTPS URL without credentials or a fragment.")
+        if len(tv_test_peer_file["TV_TEST_PEER_TOKEN"]) < 32:
+            raise DeployError("Temporary TV peer token must be at least 32 characters.")
+        tv_test_peer = {
+            "enabled": True,
+            "url": tv_test_peer_file["TV_TEST_PEER_URL"],
+            "token": tv_test_peer_file["TV_TEST_PEER_TOKEN"],
+            "device_id": tv_test_peer_file["TV_TEST_PEER_DEVICE_ID"],
+            "allow_non_tv_offers": tv_test_peer_file.get("TV_TEST_PEER_ALLOW_NON_TV", False),
+        }
 
     tuya_lines = (WORK / "tuya-credentials").read_text().splitlines()
     if len(tuya_lines) != 2 or not all(tuya_lines):
@@ -82,19 +119,49 @@ def runtime_secrets():
     if not isinstance(cameras, dict) or not cameras:
         raise DeployError("Camera config is empty or invalid.")
 
+    allowed_override_names = {
+        "GOOGLE_HOME_PAIRING_PIN",
+        "SMARTTHINGS_PAIRING_PIN",
+        "TV_APP_PAIRING_PIN",
+    }
     allowed_overrides = {
         key: value for key, value in overrides.items()
-        if key in ("GOOGLE_HOME_PAIRING_PIN", "SMARTTHINGS_PAIRING_PIN")
+        if key in allowed_override_names
     }
+    tv_pairing_pin = allowed_overrides.get("TV_APP_PAIRING_PIN")
+    if tv_pairing_pin is not None and (
+            not isinstance(tv_pairing_pin, str) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", tv_pairing_pin)):
+        raise DeployError("TV_APP_PAIRING_PIN must contain 4 to 64 letters, numbers, underscores, or hyphens.")
     values = {
         **oauth,
         **allowed_overrides,
         "CAMERAS_JSON": json.dumps(cameras, separators=(",", ":")),
         **smartthings,
         **smartthings_callback,
+        "TV_CONTROLLED_PEER_CONFIG": json.dumps(tv_test_peer, separators=(",", ":")),
         "TUYA_ACCESS_ID": tuya_access_id,
         "TUYA_ACCESS_SECRET": tuya_access_secret,
     }
+    if worker_name == "realme-camera-tv":
+        tv_pairing_pin = (
+            allowed_overrides.get("TV_APP_PAIRING_PIN") or
+            allowed_overrides.get("SMARTTHINGS_PAIRING_PIN") or
+            oauth.get("GOOGLE_HOME_PAIRING_PIN")
+        )
+        if not isinstance(tv_pairing_pin, str) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", tv_pairing_pin):
+            raise DeployError("TV app pairing PIN must contain 4 to 64 letters, numbers, underscores, or hyphens.")
+        tv_values = {
+            "CAMERAS_JSON": values["CAMERAS_JSON"],
+            "GOOGLE_HOME_ACCOUNT_ID": values["GOOGLE_HOME_ACCOUNT_ID"],
+            "OAUTH_SIGNING_SECRET": values["OAUTH_SIGNING_SECRET"],
+            "TUYA_ACCESS_ID": values["TUYA_ACCESS_ID"],
+            "TUYA_ACCESS_SECRET": values["TUYA_ACCESS_SECRET"],
+            "TV_APP_PAIRING_PIN": tv_pairing_pin,
+        }
+        return [
+            {"type": "secret_text", "name": name, "text": value}
+            for name, value in sorted(tv_values.items())
+        ]
     return [
         {"type": "secret_text", "name": name, "text": value}
         for name, value in sorted(values.items())
@@ -160,9 +227,13 @@ def main():
             or not isinstance(api_token, str) or len(api_token) < 20):
         raise DeployError("Cloudflare access config needs a valid account_id and API token.")
 
-    runtime = runtime_secrets()
-    config = read_json(PROJECT / "wrangler.jsonc")
+    config_value = os.environ.get("REALME_CAMERA_WRANGLER_CONFIG", "wrangler.jsonc")
+    config_path = Path(config_value)
+    if not config_path.is_absolute():
+        config_path = PROJECT / config_path
+    config = read_json(config_path)
     worker_name = config.get("name", "")
+    runtime = runtime_secrets(worker_name)
     compatibility_date = config.get("compatibility_date", "")
     main_path = config.get("main", "")
     if (not isinstance(worker_name, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", worker_name)
@@ -181,7 +252,11 @@ def main():
     metadata = {
         "main_module": "index.js",
         "compatibility_date": compatibility_date,
+        **({"observability": config["observability"]} if isinstance(config.get("observability"), dict) else {}),
         "bindings": runtime + [
+            {"type": "plain_text", "name": key, "text": str(value)}
+            for key, value in config.get("vars", {}).items()
+        ] + [
             {
                 "type": "kv_namespace",
                 "name": item["binding"],
@@ -210,20 +285,29 @@ def main():
     )
 
     url = f"https://{worker_name}.{subdomain}.workers.dev"
-    try:
-        health_request = urllib.request.Request(
-            url + "/health",
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "realme-camera-bridge-deployer/1.0",
-            },
-        )
-        with urllib.request.urlopen(health_request, timeout=20) as response:
-            health = json.loads(response.read())
-    except Exception as exc:
-        raise DeployError(f"Worker deployed, but its health endpoint did not respond ({type(exc).__name__}).") from exc
-    if health.get("status") != "ok":
-        raise DeployError("Worker deployed, but its health endpoint returned an unexpected response.")
+    health_path = "/tv/api/health" if worker_name == "realme-camera-tv" else "/health"
+    health = None
+    last_error = None
+    for attempt in range(10):
+        try:
+            health_request = urllib.request.Request(
+                url + health_path,
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "realme-camera-bridge-deployer/1.0",
+                },
+            )
+            with urllib.request.urlopen(health_request, timeout=20) as response:
+                health = json.loads(response.read())
+            if health.get("status") == "ok":
+                break
+            last_error = "unexpected response"
+        except Exception as exc:
+            last_error = type(exc).__name__
+        if attempt < 9:
+            time.sleep(2)
+    if not health or health.get("status") != "ok":
+        raise DeployError(f"Worker deployed, but its health endpoint did not become ready ({last_error}).")
     print("Cloudflare Worker deployed and health endpoint responded.")
     print("Worker URL:", url)
 

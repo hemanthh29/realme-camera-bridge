@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#071a34">
+  <title>Realme Camera Bridge</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="pair-screen" class="pair-screen hidden" aria-labelledby="pair-title">
+    <section class="pair-card">
+      <div class="brand-row"><span class="brand-icon" aria-hidden="true">◉</span><span>REALME CAMERA BRIDGE</span></div>
+      <p class="eyebrow">FIRST TIME SETUP</p>
+      <h1 id="pair-title">Connect your cameras</h1>
+      <p class="pair-intro">Enter the bridge address and the one-time pairing code shown by your bridge.</p>
+      <form id="pair-form">
+        <label for="bridge-url">Bridge URL</label>
+        <input id="bridge-url" name="bridgeUrl" type="url" autocomplete="url" spellcheck="false" required>
+        <label for="pairing-code">Pairing code</label>
+        <input id="pairing-code" name="pin" type="password" inputmode="text" autocomplete="one-time-code" required>
+        <p id="pair-error" class="error-message" role="alert" aria-live="polite"></p>
+        <div class="pair-actions">
+          <button id="pair-refresh" class="button secondary" type="button">Refresh</button>
+          <button class="button primary" type="submit">Submit</button>
+        </div>
+      </form>
+      <div class="pair-bottom"><span id="pair-compat">Checking TV support…</span><button id="pair-errors" class="text-button" type="button">Live errors</button></div>
+    </section>
+  </main>
+
+  <main id="dashboard" class="screen hidden">
+    <header class="topbar">
+      <div class="brand-row"><span class="brand-icon" aria-hidden="true">◉</span><div><strong>Home</strong><small>REALME CAMERA BRIDGE</small></div></div>
+      <div class="toolbar">
+        <span id="bridge-state" class="bridge-state"><i></i><span>Connecting</span></span>
+        <button id="refresh-button" class="button toolbar-button" type="button" aria-label="Refresh cameras">↻ <span>Refresh</span></button>
+        <button id="url-button" class="button toolbar-button" type="button" aria-label="Bridge URL settings">URL</button>
+        <button id="errors-button" class="button toolbar-button" type="button">Live errors <b id="error-count" class="error-count hidden">0</b></button>
+      </div>
+    </header>
+
+    <section id="url-panel" class="url-panel hidden" aria-label="Bridge URL settings">
+      <label for="settings-url">Bridge URL</label>
+      <input id="settings-url" type="url" spellcheck="false">
+      <button id="save-url" class="button primary" type="button">Save</button>
+      <button id="unpair-button" class="button subtle" type="button">Unpair</button>
+    </section>
+
+    <section class="home-content">
+      <div class="section-title"><div><p class="eyebrow">LIFE</p><h1>Your cameras</h1></div><span id="camera-count" class="subtle-label">Loading…</span></div>
+      <button id="home-cctv-tile" class="home-tile" type="button">
+        <span class="tile-icon home-camera-icon" aria-hidden="true">◉</span>
+        <span class="tile-copy"><strong>Home CCTV</strong><small id="group-subtitle">All cameras · Live multi-view</small></span>
+        <span id="group-count" class="tile-count">—</span>
+        <span class="tile-chevron" aria-hidden="true">›</span>
+      </button>
+
+      <div class="section-title living-title"><div><p class="eyebrow">ROOM</p><h2>Living room</h2></div></div>
+      <div id="camera-grid" class="camera-grid" aria-label="Individual cameras"></div>
+      <div id="empty-cameras" class="empty-state hidden">
+        <span class="empty-icon" aria-hidden="true">◉</span><strong>No cameras found</strong>
+        <span>Check that your Smart Life cameras are connected to the Tuya project used by the bridge.</span>
+        <button id="empty-refresh" class="button secondary" type="button">Refresh</button>
+      </div>
+    </section>
+    <footer class="dashboard-footer"><span>Use the remote arrows to move; press OK to open.</span><span id="dashboard-message">Ready</span></footer>
+  </main>
+
+  <main id="player-screen" class="screen player-screen hidden">
+    <header class="player-topbar">
+      <button id="back-button" class="button back-button" type="button" aria-label="Back to camera dashboard">‹ <span>Home CCTV</span></button>
+      <div class="player-title"><strong id="player-title">Home CCTV</strong><small id="player-subtitle">Connecting cameras…</small></div>
+      <div class="toolbar player-toolbar">
+        <button id="player-errors-button" class="button toolbar-button" type="button">Live errors <b id="player-error-count" class="error-count hidden">0</b></button>
+        <button id="stop-all-button" class="button toolbar-button" type="button">Stop</button>
+      </div>
+    </header>
+    <section id="player-grid" class="player-grid" aria-label="Live camera feeds"></section>
+  </main>
+
+  <section id="errors-panel" class="errors-panel hidden" role="dialog" aria-modal="true" aria-labelledby="errors-title">
+    <div class="errors-head"><div><p class="eyebrow">CONNECTION REPORT</p><h2 id="errors-title">Live errors</h2></div><button id="close-errors" class="button close-button" type="button" aria-label="Close live errors">×</button></div>
+    <p class="errors-note">Live setup and playback events from this TV. Pairing codes, tokens, SDP and ICE credentials are excluded.</p>
+    <ol id="error-log" class="error-log"></ol>
+    <div class="errors-actions"><button id="save-log" class="button secondary" type="button">Save report</button><button id="clear-log" class="button subtle" type="button">Clear</button></div>
+  </section>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

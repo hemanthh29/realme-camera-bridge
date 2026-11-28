@@ -1,4 +1,6 @@
 dist/
+tv-app/.buildResult/
+tv-app/*.wgt
 site.tar.gz
 .wrangler/
 .env

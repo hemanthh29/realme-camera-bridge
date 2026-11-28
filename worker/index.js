@@ -26,7 +26,10 @@ const SMARTTHINGS_CALLBACK_ERROR_ENUMS = new Set([
   "TOKEN-EXPIRED",
 ]);
 const SMARTTHINGS_CALLBACK_CACHE = new Map();
+const SMARTTHINGS_OAUTH_SCOPE = "camera_access";
 const MAX_REQUEST_BYTES = 64 * 1024;
+const MAX_CONTROLLED_PEER_RESPONSE_BYTES = 256 * 1024;
+const CONTROLLED_PEER_TIMEOUT_MS = 12_000;
 const AUTH_PAGE_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
@@ -128,7 +131,11 @@ async function authorize(request, url, env) {
   if (!validOAuthRequest(fields, client, platform)) {
     return new Response("Invalid account-linking request.", { status: 400 });
   }
-  if (platform === "smartthings" && params.get("scope")) fields.scope = params.get("scope");
+  if (platform === "smartthings") {
+    const scope = normalizeSmartThingsOAuthScope(params.get("scope"));
+    if (!scope) return new Response("Unsupported OAuth scope.", { status: 400 });
+    fields.scope = scope;
+  }
 
   if (request.method !== "POST") {
     return new Response(authorizePage(fields, platform), {
@@ -174,7 +181,10 @@ async function authorize(request, url, env) {
     exp: nowSeconds() + AUTH_CODE_LIFETIME_SECONDS,
     nonce: crypto.randomUUID(),
   };
-  if (platform === "smartthings") codePayload.platform = "smartthings";
+  if (platform === "smartthings") {
+    codePayload.platform = "smartthings";
+    codePayload.scope = fields.scope;
+  }
   const code = await signPayload(codePayload, env.OAUTH_SIGNING_SECRET);
   const callback = new URL(fields.redirect_uri);
   callback.searchParams.set("code", code);
@@ -202,6 +212,17 @@ function getOAuthClient(env, clientId, platform) {
     return { id: env.SMARTTHINGS_CLIENT_ID, secret: env.SMARTTHINGS_CLIENT_SECRET, platform: "smartthings" };
   }
   return null;
+}
+
+function normalizeSmartThingsOAuthScope(value) {
+  // No scope in the request means the bridge's one supported permission set.
+  // Existing links therefore continue to work while the Schema app is updated.
+  if (value == null || value === "") return SMARTTHINGS_OAUTH_SCOPE;
+  if (typeof value !== "string") return null;
+  if (value.trim() === "") return SMARTTHINGS_OAUTH_SCOPE;
+  const scopes = value.trim().split(/\s+/);
+  if (scopes.length !== 1 || scopes[0] !== SMARTTHINGS_OAUTH_SCOPE) return null;
+  return SMARTTHINGS_OAUTH_SCOPE;
 }
 
 function validOAuthRequest({ client_id: clientId, redirect_uri: redirectUri, state, response_type: responseType }, client, platform) {
@@ -247,6 +268,7 @@ async function token(request, env) {
   const grantType = form.get("grant_type");
   const subject = env.GOOGLE_HOME_ACCOUNT_ID;
   let platform = "google";
+  let smartThingsScope = null;
   let payload;
 
   if (grantType === "authorization_code") {
@@ -263,6 +285,10 @@ async function token(request, env) {
         (platform === "google" && code.platform && code.platform !== "google")) {
       return json({ error: "invalid_grant" }, 400);
     }
+    if (platform === "smartthings") {
+      smartThingsScope = normalizeSmartThingsOAuthScope(code.scope);
+      if (!smartThingsScope) return json({ error: "invalid_grant" }, 400);
+    }
   } else if (grantType === "refresh_token") {
     const refresh = await verifyPayload(form.get("refresh_token") || "", env.OAUTH_SIGNING_SECRET);
     platform = refresh?.platform === "smartthings" ? "smartthings" : "google";
@@ -275,6 +301,10 @@ async function token(request, env) {
         (refresh.client_id && refresh.client_id !== client.id) ||
         (platform === "smartthings" && refresh.client_id !== client.id)) {
       return json({ error: "invalid_grant" }, 400);
+    }
+    if (platform === "smartthings") {
+      smartThingsScope = normalizeSmartThingsOAuthScope(refresh.scope);
+      if (!smartThingsScope) return json({ error: "invalid_grant" }, 400);
     }
   } else {
     return json({ error: "unsupported_grant_type" }, 400);
@@ -291,13 +321,14 @@ async function token(request, env) {
   if (platform === "smartthings") {
     accessTokenPayload.platform = "smartthings";
     accessTokenPayload.client_id = clientCredentials.id;
+    accessTokenPayload.scope = smartThingsScope;
   }
   const accessToken = await signPayload(accessTokenPayload, env.OAUTH_SIGNING_SECRET);
   const refreshToken = grantType === "refresh_token"
     ? form.get("refresh_token")
     : await signPayload({
       ...(platform === "smartthings"
-        ? { platform: "smartthings", client_id: clientCredentials.id }
+        ? { platform: "smartthings", client_id: clientCredentials.id, scope: smartThingsScope }
         : {}),
       type: "refresh_token",
       sub: subject,
@@ -310,6 +341,7 @@ async function token(request, env) {
     access_token: accessToken,
     refresh_token: refreshToken,
     expires_in: expiresIn,
+    ...(platform === "smartthings" ? { scope: smartThingsScope } : {}),
   });
 }
 
@@ -340,7 +372,8 @@ async function verifySmartThingsAccessToken(value, env) {
   const payload = await verifyPayload(match[1], env.OAUTH_SIGNING_SECRET);
   if (!payload || payload.type !== "access_token" || payload.platform !== "smartthings" ||
       payload.client_id !== env.SMARTTHINGS_CLIENT_ID || payload.exp < nowSeconds() ||
-      payload.sub !== env.GOOGLE_HOME_ACCOUNT_ID) return null;
+      payload.sub !== env.GOOGLE_HOME_ACCOUNT_ID ||
+      !normalizeSmartThingsOAuthScope(payload.scope)) return null;
   return payload.sub;
 }
 
@@ -506,6 +539,7 @@ async function handleSmartThings(body, env) {
     let online;
     let tuyaToken;
     let webRtcConfig;
+    let controlledPeerAttempted = false;
     const checkOnline = async () => {
       if (online !== undefined) return online;
       try {
@@ -568,14 +602,73 @@ async function handleSmartThings(body, env) {
           const tuyaOffer = addBundleForTuya(pcmuOffer.sdp);
           const offerSummary = summarizeSdp(offer);
           const iceServerSummary = summarizeIceServers(args[2]);
-          const tvCompatibilityOffer = !offerSummary.hasBundle && !iceServerSummary.provided;
+          const tvCompatibilityOffer = !iceServerSummary.provided;
+          const controlledPeer = getControlledPeerConfig(env, externalDeviceId, tvCompatibilityOffer);
           console.info(JSON.stringify({
             source: "smartthings_sdp_probe",
             event: "offer_received",
             sdp: offerSummary,
             iceServers: iceServerSummary,
             tvCompatibilityOffer,
+            controlledPeerConfigured: Boolean(controlledPeer),
           }));
+          if (controlledPeer) {
+            controlledPeerAttempted = true;
+            try {
+              const sessionId = await smartThingsSessionId(streamId);
+              console.info(JSON.stringify({
+                source: "smartthings_sdp_probe",
+                event: "controlled_peer_offer_started",
+                requestIdSuffix: summarizeRequestId(requestId),
+                sessionIdSuffix: sessionId.slice(-8),
+                sdp: offerSummary,
+              }));
+              const peerAnswer = await requestControlledPeer(
+                controlledPeer,
+                "offer",
+                { sessionId, sdp: offer },
+              );
+              const candidates = peerAnswer.candidates.length
+                ? peerAnswer.candidates
+                : extractSdpCandidates(peerAnswer.sdp);
+              if (!hasActiveMediaSection(peerAnswer.sdp) || !candidates.length) {
+                throw Object.assign(new Error("controlled_peer_answer_incomplete"), {
+                  safeReason: "answer_missing_media_or_candidates",
+                });
+              }
+              console.info(JSON.stringify({
+                source: "smartthings_sdp_probe",
+                event: "controlled_peer_answer_ready",
+                requestIdSuffix: summarizeRequestId(requestId),
+                sessionIdSuffix: sessionId.slice(-8),
+                sdp: summarizeSdp(peerAnswer.sdp),
+                candidateCount: candidates.length,
+                candidateTypes: candidates.map(summarizeIceCandidate),
+                candidateEndpoints: candidates.map(summarizeIceCandidateEndpoint),
+              }));
+              states.push({
+                component: "main",
+                capability: "st.webrtc",
+                attribute: "sdpAnswer",
+                value: { id: streamId, sdp: peerAnswer.sdp },
+              });
+              states.push(...deviceIceStates(candidates, streamId, peerAnswer.sdp));
+              deviceError = undefined;
+            } catch (error) {
+              console.info(JSON.stringify({
+                source: "smartthings_sdp_probe",
+                event: "controlled_peer_failed",
+                requestIdSuffix: summarizeRequestId(requestId),
+                reason: error?.safeReason || "peer_request_failed",
+                errorType: error?.name || "Error",
+                networkErrorCode: error?.networkErrorCode,
+                networkErrorName: error?.networkErrorName,
+                networkErrorMessage: error?.networkErrorMessage,
+              }));
+              deviceError = [{ errorEnum: "DEVICE-UNAVAILABLE", detail: "The temporary camera test peer did not answer." }];
+            }
+            continue;
+          }
           if (pcmuOffer.pcmuAdded) {
             console.info(JSON.stringify({
               source: "smartthings_sdp_probe",
@@ -647,7 +740,19 @@ async function handleSmartThings(body, env) {
           console.info(JSON.stringify({
             source: "smartthings_sdp_probe",
             event: "answer_received",
+            originalOffer: offerSummary,
+            offerSentToTuya: summarizeSdp(tuyaOffer.sdp),
+            tuyaAnswer: summarizeSdp(exchange.answer),
+            answerAfterCompatibilityRewrites: summarizeSdp(answer),
             sdp: summarizeSdp(responseAnswer),
+            transforms: {
+              pcmuAdded: pcmuOffer.pcmuAdded,
+              bundleAdded: tuyaOffer.bundleAdded,
+              h264ProfileChanged: h264Alignment.changed,
+              candidatesEmbedded: embeddedCandidates.addedCount,
+              candidateTargetMid: embeddedCandidates.targetMid,
+              candidateTargetMLineIndex: embeddedCandidates.targetMLineIndex,
+            },
             answerMessages: exchange.answerMessages.map(summarizeSdp),
             tuyaCandidateCount: exchange.candidates.length,
             tuyaCandidateTypes: exchange.candidates.map(summarizeIceCandidate),
@@ -705,11 +810,46 @@ async function handleSmartThings(body, env) {
           if (typeof streamId !== "string" || !streamId || typeof candidate !== "string" || !candidate) {
             throw new Error("SmartThings sent an invalid ICE candidate");
           }
-          const config = await getWebRtcConfig();
           const sessionId = await smartThingsSessionId(streamId);
           const hint = typeof ice === "object" && ice
             ? { sdpMid: ice.sdpMid, sdpMLineIndex: ice.sdpMLineIndex }
             : undefined;
+          const controlledPeer = getControlledPeerConfig(env, externalDeviceId, true);
+          if (controlledPeer) {
+            let peerResult = { handled: false };
+            try {
+              peerResult = await requestControlledPeer(
+                controlledPeer,
+                "clientIce",
+                {
+                  sessionId,
+                  candidate: candidate.replace(/^a=/, "").trim(),
+                  sdpMid: hint?.sdpMid || null,
+                  sdpMLineIndex: Number.isInteger(hint?.sdpMLineIndex) ? hint.sdpMLineIndex : null,
+                },
+                { allowUnhandled: true },
+              );
+            } catch (error) {
+              console.info(JSON.stringify({
+                source: "smartthings_sdp_probe",
+                event: "controlled_peer_client_ice_route_unavailable",
+                sessionIdSuffix: sessionId.slice(-8),
+                reason: error?.safeReason || "peer_request_failed",
+              }));
+            }
+            if (peerResult.handled) {
+              controlledPeerAttempted = true;
+              console.info(JSON.stringify({
+                source: "smartthings_sdp_probe",
+                event: "controlled_peer_client_ice",
+                sessionIdSuffix: sessionId.slice(-8),
+                candidate: summarizeIceCandidate(candidate),
+              }));
+              deviceError = undefined;
+              continue;
+            }
+          }
+          const config = await getWebRtcConfig();
           console.info(JSON.stringify({
             source: "smartthings_sdp_probe",
             event: "client_ice_received",
@@ -766,8 +906,38 @@ async function handleSmartThings(body, env) {
         try {
           const streamId = command.arguments?.[0];
           if (typeof streamId === "string" && streamId) {
-            const config = await getWebRtcConfig();
             const sessionId = await smartThingsSessionId(streamId);
+            const controlledPeer = getControlledPeerConfig(env, externalDeviceId, true);
+            if (controlledPeer) {
+              let peerResult = { handled: false };
+              try {
+                peerResult = await requestControlledPeer(
+                  controlledPeer,
+                  "end",
+                  { sessionId },
+                  { allowUnhandled: true },
+                );
+              } catch (error) {
+                console.info(JSON.stringify({
+                  source: "smartthings_sdp_probe",
+                  event: "controlled_peer_end_route_unavailable",
+                  sessionIdSuffix: sessionId.slice(-8),
+                  reason: error?.safeReason || "peer_request_failed",
+                }));
+              }
+              if (peerResult.handled) {
+                controlledPeerAttempted = true;
+                states.push({
+                  component: "main",
+                  capability: "st.webrtc",
+                  attribute: "sdpAnswer",
+                  value: { id: streamId, sdp: "" },
+                });
+                deviceError = undefined;
+                continue;
+              }
+            }
+            const config = await getWebRtcConfig();
             await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "disconnect", {
               mode: "webrtc",
             }, null);
@@ -786,15 +956,17 @@ async function handleSmartThings(body, env) {
         deviceError = [{ errorEnum: "CAPABILITY-NOT-SUPPORTED", detail: "Camera command is not supported." }];
       }
     }
-    online = await checkOnline();
-    states.push({
-      component: "main",
-      capability: "st.healthCheck",
-      attribute: "healthStatus",
-      value: online ? "online" : "offline",
-    });
-    if (!online) {
-      deviceError = [{ errorEnum: "DEVICE-OFFLINE", detail: "Camera is offline in Tuya." }];
+    if (!controlledPeerAttempted) {
+      online = await checkOnline();
+      states.push({
+        component: "main",
+        capability: "st.healthCheck",
+        attribute: "healthStatus",
+        value: online ? "online" : "offline",
+      });
+      if (!online) {
+        deviceError = [{ errorEnum: "DEVICE-OFFLINE", detail: "Camera is offline in Tuya." }];
+      }
     }
     return {
       externalDeviceId,
@@ -1266,10 +1438,19 @@ function summarizeSmartThingsResponse(response) {
 function summarizeSdp(sdp) {
   const lines = sdp.replace(/\r?\n$/, "").split(/\r?\n/).map((line) => line.trim());
   const sections = [];
+  const sessionIceOptions = [];
+  const bundleGroups = lines.flatMap((line) => {
+    const match = /^a=group:BUNDLE(?:\s+(.*))?$/i.exec(line);
+    return match ? [match[1] ? match[1].trim().split(/\s+/) : []] : [];
+  });
   const candidateEndpoints = lines.filter((line) => line.startsWith("a=candidate:"))
     .map(summarizeIceCandidateEndpoint);
   let current;
   for (const line of lines) {
+    if (!current) {
+      const sessionOptions = /^a=ice-options:(.+)$/i.exec(line)?.[1];
+      if (sessionOptions) sessionIceOptions.push(...sessionOptions.trim().split(/\s+/));
+    }
     if (line.startsWith("m=")) {
       const fields = line.slice(2).split(/\s+/);
       current = {
@@ -1278,27 +1459,66 @@ function summarizeSdp(sdp) {
         mid: null,
         rejected: fields[1] === "0",
         protocol: fields[2] || "unknown",
+        payloadTypes: fields.slice(3),
         codecs: [],
+        codecMappings: [],
         h264Profiles: [],
         h264PacketizationModes: [],
+        candidateEndpoints: [],
+        iceOptions: [],
         direction: "default",
         rtcpMux: false,
         hasIceCredentials: false,
+        iceUfragPresent: false,
+        icePwdPresent: false,
         hasFingerprint: false,
+        bundleOnly: false,
+        endOfCandidates: false,
         setup: null,
       };
       sections.push(current);
     } else if (current) {
       const mid = /^a=mid:(\S+)/i.exec(line)?.[1];
       if (mid) current.mid = mid;
-      const codec = /^a=rtpmap:\d+\s+([^/\s]+)/i.exec(line)?.[1]?.toLowerCase();
-      if (codec) current.codecs.push(codec);
+      const rtpmap = /^a=rtpmap:(\d+)\s+([^\s]+)/i.exec(line);
+      if (rtpmap) {
+        const codec = rtpmap[2].split("/", 1)[0].toLowerCase();
+        current.codecs.push(codec);
+        current.codecMappings.push({ payloadType: rtpmap[1], codec, fmtp: {} });
+      }
+      const fmtp = /^a=fmtp:(\d+)\s+(.+)$/i.exec(line);
+      if (fmtp) {
+        const mapping = current.codecMappings.find((entry) => entry.payloadType === fmtp[1]);
+        if (mapping) {
+          for (const parameter of fmtp[2].split(";")) {
+            const [key, ...valueParts] = parameter.trim().split("=");
+            const normalizedKey = key?.toLowerCase();
+            if (["profile-level-id", "packetization-mode", "level-asymmetry-allowed"].includes(normalizedKey)) {
+              mapping.fmtp[normalizedKey] = valueParts.join("=").trim();
+            }
+          }
+        }
+      }
+      if (/^a=candidate:/i.test(line)) {
+        current.candidateEndpoints.push(summarizeIceCandidateEndpoint(line));
+      }
       if (/^a=(sendrecv|sendonly|recvonly|inactive)$/i.test(line)) {
         current.direction = line.slice(2).toLowerCase();
       }
       if (line === "a=rtcp-mux") current.rtcpMux = true;
-      if (line.startsWith("a=ice-ufrag:") || line.startsWith("a=ice-pwd:")) current.hasIceCredentials = true;
+      if (line.startsWith("a=ice-ufrag:")) {
+        current.hasIceCredentials = true;
+        current.iceUfragPresent = true;
+      }
+      if (line.startsWith("a=ice-pwd:")) {
+        current.hasIceCredentials = true;
+        current.icePwdPresent = true;
+      }
       if (line.startsWith("a=fingerprint:")) current.hasFingerprint = true;
+      const iceOptions = /^a=ice-options:(.+)$/i.exec(line)?.[1];
+      if (iceOptions) current.iceOptions.push(...iceOptions.trim().split(/\s+/));
+      if (/^a=bundle-only$/i.test(line)) current.bundleOnly = true;
+      if (/^a=end-of-candidates$/i.test(line)) current.endOfCandidates = true;
       const setup = /^a=setup:(\S+)/i.exec(line)?.[1];
       if (setup) current.setup = setup.toLowerCase();
       if (/^a=fmtp:\d+\s+/i.test(line)) {
@@ -1313,12 +1533,19 @@ function summarizeSdp(sdp) {
     chars: sdp.length,
     hasBlankLines: sdp.length > 0 && lines.includes(""),
     endsWithCrlf: sdp.endsWith("\r\n"),
-    hasBundle: lines.some((line) => line.startsWith("a=group:BUNDLE")),
+    hasBundle: bundleGroups.length > 0,
+    bundleGroups,
+    sessionIceOptions: [...new Set(sessionIceOptions)],
     candidateEndpoints,
     candidateTypes: [...new Set(candidateEndpoints.map((candidate) => `${candidate.type}/${candidate.protocol}`))],
     sections: sections.map((section) => ({
       ...section,
       codecs: [...new Set(section.codecs)],
+      iceOptions: [...new Set([...sessionIceOptions, ...section.iceOptions])],
+      codecMappings: section.codecMappings.map((mapping) => ({
+        ...mapping,
+        fmtp: Object.keys(mapping.fmtp).length ? mapping.fmtp : undefined,
+      })),
       h264Profiles: [...new Set(section.h264Profiles)],
       h264PacketizationModes: [...new Set(section.h264PacketizationModes)],
     })),
@@ -1569,6 +1796,115 @@ function summarizeIceServers(iceServers) {
     hasUsername: typeof iceServers.username === "string" && Boolean(iceServers.username),
     hasPassword: typeof iceServers.password === "string" && Boolean(iceServers.password),
   };
+}
+
+function getControlledPeerConfig(env, externalDeviceId, tvCompatibilityOffer) {
+  if (!externalDeviceId ||
+      typeof env.TV_CONTROLLED_PEER_CONFIG !== "string" || !env.TV_CONTROLLED_PEER_CONFIG) {
+    return null;
+  }
+  let config;
+  try {
+    config = JSON.parse(env.TV_CONTROLLED_PEER_CONFIG);
+  } catch {
+    return null;
+  }
+  if (config?.enabled !== true || config.device_id !== externalDeviceId ||
+      (!tvCompatibilityOffer && config.allow_non_tv_offers !== true) ||
+      typeof config.url !== "string" || !config.url ||
+      typeof config.token !== "string" || config.token.length < 32) return null;
+  try {
+    const endpoint = new URL(config.url);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash) return null;
+    return { endpoint: endpoint.toString(), token: config.token };
+  } catch {
+    return null;
+  }
+}
+
+async function requestControlledPeer(config, action, data, options = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CONTROLLED_PEER_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(config.endpoint, {
+      method: "POST",
+      // Cloudflare Workers support "follow" and "manual", but not "error".
+      // Manual prevents an unexpected tunnel redirect from forwarding the peer token.
+      redirect: "manual",
+      signal: controller.signal,
+      headers: {
+        "Authorization": `Bearer ${config.token}`,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Cache-Control": "no-store",
+      },
+      body: JSON.stringify({ action, ...data }),
+    });
+  } catch (error) {
+    const causeCode = error?.cause?.code;
+    const causeName = error?.cause?.name;
+    throw Object.assign(new Error("controlled_peer_request_failed"), {
+      safeReason: error?.name === "AbortError" ? "peer_timeout" : "peer_unreachable",
+      networkErrorCode: typeof causeCode === "string" && /^[A-Z0-9_]{1,32}$/.test(causeCode)
+        ? causeCode
+        : undefined,
+      networkErrorName: typeof causeName === "string" && /^[A-Za-z0-9_]{1,32}$/.test(causeName)
+        ? causeName
+        : undefined,
+      networkErrorMessage: typeof error?.message === "string"
+        ? error.message.replace(/https?:\/\/[^\s]+/g, "[url]").slice(0, 120)
+        : undefined,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (options.allowUnhandled && response.status === 404) return { handled: false };
+  if (!response.ok) {
+    throw Object.assign(new Error("controlled_peer_http_error"), {
+      safeReason: `peer_http_${response.status}`,
+    });
+  }
+  const responseText = await response.text();
+  if (new TextEncoder().encode(responseText).byteLength > MAX_CONTROLLED_PEER_RESPONSE_BYTES) {
+    throw Object.assign(new Error("controlled_peer_response_too_large"), {
+      safeReason: "peer_response_too_large",
+    });
+  }
+  let payload;
+  try {
+    payload = JSON.parse(responseText);
+  } catch {
+    throw Object.assign(new Error("controlled_peer_invalid_json"), {
+      safeReason: "peer_response_invalid_json",
+    });
+  }
+  if (options.allowUnhandled && payload?.handled === false) return { handled: false };
+  if (action !== "offer") return { handled: payload?.handled === true };
+  if (payload?.type !== "answer" || typeof payload.sdp !== "string" ||
+      payload.sdp.length > MAX_CONTROLLED_PEER_RESPONSE_BYTES ||
+      !payload.sdp.startsWith("v=0") || !payload.sdp.includes("m=video ")) {
+    throw Object.assign(new Error("controlled_peer_answer_invalid"), {
+      safeReason: "peer_answer_invalid",
+    });
+  }
+  const candidates = Array.isArray(payload.candidates)
+    ? payload.candidates.filter((candidate) => typeof candidate === "string")
+    : [];
+  return { sdp: payload.sdp, candidates };
+}
+
+function extractSdpCandidates(sdp) {
+  let video = false;
+  return sdp.split(/\r?\n/).flatMap((rawLine) => {
+    const line = rawLine.trim();
+    if (line.startsWith("m=")) {
+      video = /^m=video\s/i.test(line);
+      return [];
+    }
+    return video && /^a=candidate:/i.test(line) ? [line.slice(2)] : [];
+  });
 }
 
 async function smartThingsSessionId(streamId) {

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<widget xmlns="http://www.w3.org/ns/widgets"
+        xmlns:tizen="http://tizen.org/ns/widgets"
+        id="https://realme-camera-tv.hemanthgamasu000.workers.dev/tv"
+        version="0.1.7"
+        viewmodes="maximized">
+  <tizen:application id="RealmeCam1.Camera" package="RealmeCam1" required_version="6.5" />
+  <content src="index.html" />
+  <name>Realme Camera Bridge</name>
+  <icon src="icon.svg" />
+  <tizen:profile name="tv-samsung" />
+  <tizen:metadata key="http://samsung.com/tv/metadata/use.game.mode" value="true" />
+  <tizen:privilege name="http://tizen.org/privilege/internet" />
+  <access origin="https://realme-camera-tv.hemanthgamasu000.workers.dev" subdomains="true" />
+</widget>

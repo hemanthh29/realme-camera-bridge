@@ -1,75 +1,96 @@
 # Realme Camera Bridge
 
-This Cloudflare Worker connects Tuya-backed Realme cameras to Google Home and SmartThings. Google Home requests HLS streams; SmartThings uses WebRTC signaling, with media carried over Tuya's peer-to-peer path or TURN relay. It does not keep a camera feed running on a home computer.
+This project connects Tuya-backed Realme cameras to Google Home and SmartThings, and includes a standalone Samsung Tizen app for live viewing. The TV app uses its own Cloudflare Worker. Camera video is delivered by Tuya over HLS or WebRTC; the Workers handle account linking and signaling and do not relay the video feed.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the deployed components, OAuth and stream flows, runtime configuration, and current limitations.
-See [REFERENCES.md](REFERENCES.md) for the Cloudflare, Google Home, SmartThings, Tuya, Samsung, and network documentation used by the project.
+See ARCHITECTURE.md for the service layout and streaming behavior. REFERENCES.md lists the Google Home, SmartThings, Tuya, Cloudflare, and Samsung sources used by the project.
 
 ## Current working status
 
-| Platform and screen | Stream path | Status |
+| Client | Stream path | Status |
 | --- | --- | --- |
-| Google Home mobile app | Tuya HLS | Working. HLS can have more live delay because the player waits for media segments and buffers ahead. The delay for this camera has not been measured. |
-| Google Home on a TV | Tuya HLS | Unknown; not tested. |
-| SmartThings mobile app | Tuya WebRTC | Working. No noticeable ongoing delay was observed during the successful mobile session; latency has not been formally measured. Connection setup and network relays can still delay the first frame. |
-| SmartThings on Samsung BU8000 (Tizen 6.5) | Tuya WebRTC | Still buffers when opened. Root cause is unknown. |
+| Google Home mobile | Tuya HLS | Working. HLS can add startup and live delay because the player buffers media segments; delay has not been measured on this setup. |
+| Google Home on a TV | Tuya HLS | Not tested. |
+| SmartThings mobile | Tuya WebRTC | Working on the restored bridge configuration. |
+| SmartThings built-in viewer on Samsung BU8000 | Tuya WebRTC | Working in the latest user-reported check after restoring the bridge. Earlier attempts buffered; the exact cause was not isolated. |
+| Standalone Home CCTV Tizen app on Samsung BU8000 | Tuya WebRTC | Working. Both cameras played in the combined Home CCTV view and in individual camera views in the latest user test. |
 
-See [streaming behavior and future work](ARCHITECTURE.md#streaming-behavior-and-future-work) and the [TV investigation notes](ARCHITECTURE.md#known-issue-smartthings-tv-video-buffers). These results apply to the tested realme 360 camera; compatibility with other models is unverified.
+These results are from the tested realme 360 camera and Samsung BU8000. Other camera models and TV models are unverified.
 
-## Future implementation
+## Current deployed versions
 
-- **Google Home WebRTC:** The bridge currently uses HLS for Google Home. A future implementation could translate Google CameraStream WebRTC offers and signaling into Tuya's WebRTC/MQTT flow, potentially reducing live delay on supported Google screens. Google surfaces must be tested individually; this is not implemented yet, and the existing HLS path should remain available.
-- **Samsung Tizen TV:** Continue investigating why SmartThings buffers on the BU8000 using a controlled TV trace and a working mobile comparison. Only try TV-specific signaling changes when the trace points to a concrete mismatch, then confirm SmartThings mobile still works. The built-in Tizen viewer's issue remains unresolved.
-- **Viewing alternatives:** SmartThings mobile is the verified option while the TV issue is unresolved. An external Cast or Google TV receiver could be tested with the Google Home HLS stream; this has not been tested on this setup and may retain HLS delay.
+| Cloudflare Worker | Version | Purpose |
+| --- | --- | --- |
+| realme-camera-bridge | 92 active; 87 retained as rollback | Google Home and SmartThings. Version 92 is an exact code and binding clone of version 87. |
+| realme-camera-tv | 4 active | Pairing, camera list, and Tuya WebRTC signaling for the standalone TV app. |
 
-See [the architecture notes](ARCHITECTURE.md#streaming-behavior-and-future-work) for protocol details and diagnostics.
+The current source files are kept separate: worker/index.js is the Google Home and SmartThings Worker; tv-worker/index.js is the TV Worker; tv-app/ is the Tizen application. The source for each Worker matches its currently deployed Cloudflare version.
 
-## Tested camera and compatibility
+## Streaming behavior and future work
 
-The tested camera is the **realme 360 camera**, a Tuya-backed camera that pairs with the **Smart Life** app. In the tested setup, the camera is paired in Smart Life, then that Smart Life account is linked to a Tuya IoT cloud project so the project can access its authorized devices through Tuya APIs. In the Tuya Developer Platform, open the project's **Devices** tab, choose **Link Tuya App Account**, then scan and approve the QR code in Smart Life. The camera becomes available to the cloud project through this account link; it is not uploaded as source code or created as a product in this repository.
+Google Home currently uses Tuya HLS. HLS delivers a playlist of media segments, so the viewer may wait for segments and buffer ahead. This can make the stream start later and appear behind the camera's live moment. The actual delay on this setup has not been measured, and the bridge cannot change Tuya's segment timing or Google Home's buffer.
 
-This bridge has been tested with the realme 360 camera only. Other Tuya-backed or Powered by Tuya cameras **may** work if they can be linked to the Smart Life account and their Tuya cloud project exposes the camera status and streaming APIs this bridge needs: HLS allocation for Google Home and WebRTC configuration/signaling for SmartThings. Tuya branding alone does not guarantee compatibility; support for other camera models, app regions, and firmware is unverified. See [Tuya's device-linking guide](https://developer.tuya.com/en/docs/iot/link-devices?id=Ka471nu1sfmkl).
+SmartThings and the standalone TV app use Tuya WebRTC signaling. Once connected, WebRTC carries media continuously and can provide a more immediate live view. Connection setup and network relays can still affect startup time.
+
+Future work:
+
+- Add a Google Home WebRTC path if the target Google Home surfaces support the required CameraStream signaling. Keep the current HLS path available.
+- Confirm compatibility across more Tuya-backed camera models and Samsung TV generations.
+- Keep the standalone TV player and the SmartThings integration independent so changes to one do not disrupt the other.
+
+## Tested camera and Tuya account link
+
+The tested camera is the realme 360 camera, a Tuya-backed camera that pairs with the Smart Life app. In this setup, the camera is paired in Smart Life and the Smart Life account is linked to a Tuya IoT cloud project through Devices → Link Tuya App Account. This gives the project cloud access to the authorized devices. The camera itself is not added as source code or as a product in this repository.
+
+Other Tuya-backed cameras may work if their linked cloud project exposes the device status and streaming APIs this bridge needs. Tuya branding alone does not guarantee compatibility.
 
 ## Repository map
 
-- `worker/index.js` — Cloudflare Worker source; edit this file.
-- `wrangler.jsonc` — Worker name, compatibility date, rate limit, and KV binding.
-- `scripts/` — build, artifact validation, KV setup, and deployment helpers.
-- `ARCHITECTURE.md` — system design and current TV streaming investigation.
-- `CONTRIBUTING.md` — local workflow, safe log collection, and issue report checklist.
-- `REFERENCES.md` — consoles, official platform documentation, and related community reports.
-- `dist/` — generated build output; do not edit or commit it.
-
-## Endpoints
-
-- `GET /health` returns a minimal availability response.
-- `/oauth/authorize` and `/oauth/token` provide Google Home account linking.
-- `POST /fulfillment` handles Google Home camera discovery, status queries, and HLS stream requests.
-- `POST /smartthings` handles SmartThings Schema discovery, state refresh, and WebRTC signaling commands.
-
-## Deployment
-
-To deploy, configure the Cloudflare API token and runtime settings described in [CONTRIBUTING.md](CONTRIBUTING.md), then run `python3 scripts/deploy-cloudflare.py`. The script uploads the Worker and its secret bindings, enables its `workers.dev` URL, and checks `/health`.
-
-The script reads Google OAuth settings from `oauth-config.json`, camera data from `camera-config.json`, and Tuya credentials from `tuya-credentials` in the workspace config directory. By default, that is the adjacent `work/` directory in this checkout layout; set `REALME_CAMERA_WORKDIR` to use another location. SmartThings OAuth client credentials and optional per-platform pairing-code overrides are stored in `~/.config/realme-camera-bridge/`. Cloudflare access is stored there as well. Keep these files private and set permissions to `600`.
-
-The Google Home fulfillment URL is the Worker URL plus `/fulfillment`. SmartThings Schema's webhook URL is the Worker URL plus `/smartthings`. Both platforms use `/oauth/authorize` and `/oauth/token`; the authorization redirect URI selects the platform.
+- worker/index.js — Google Home and SmartThings Worker source.
+- tv-worker/index.js — standalone TV Worker source.
+- tv-app/ — Samsung Tizen live-view app.
+- wrangler.jsonc and wrangler.tv.jsonc — separate Cloudflare deployment configurations.
+- scripts/ — build, deploy, and package helpers.
+- ARCHITECTURE.md — service design and current behavior.
+- CONTRIBUTING.md — development and deployment workflow.
+- REFERENCES.md — platform consoles and documentation.
+- deployments/current.json — non-secret record of deployed version numbers and source hashes.
 
 ## Build
 
-The deterministic build copies `worker/index.js` and the hosting manifest into `dist/`:
+From the repository root:
 
-```sh
-bash scripts/build.sh
-node scripts/validate-artifact.mjs
-```
+~~~sh
+npm run build
+npm run validate
+npm run package:tv
+~~~
 
-Edit `worker/index.js`, not the generated file under `dist/`.
+The Tizen package must be signed with a Samsung TV certificate profile before installing it. See tv-app/README.md for the setup and install steps.
+
+## Deploy
+
+Cloudflare deployment is separate from a GitHub push. The deploy helper reads private credentials from the local configuration described in CONTRIBUTING.md.
+
+Deploy the Google Home and SmartThings Worker:
+
+~~~sh
+python3 scripts/deploy-cloudflare.py
+~~~
+
+Deploy the standalone TV Worker:
+
+~~~sh
+REALME_CAMERA_WRANGLER_CONFIG=wrangler.tv.jsonc python3 scripts/deploy-cloudflare.py
+~~~
+
+Review the selected Worker and source before deploying. Never commit API tokens, camera configuration, OAuth secrets, pairing codes, or Samsung signing certificates.
+
+For SmartThings Schema, the partner OAuth scope is camera_access. The callback_access permission is granted to the bridge for state callbacks; it is a separate permission.
 
 ## Contributing
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). It explains the safe local checks and what evidence is needed to investigate the unresolved TV issue.
+Use a feature branch and a pull request targeting main. Start with CONTRIBUTING.md.
 
 ## License
 
-Original project code and documentation are licensed under the [MIT License](LICENSE). Third-party logos, trademarks, and other materials remain subject to their respective rights and terms.
+Original project code and documentation are licensed under the MIT License. Third-party logos, trademarks, and other materials remain subject to their respective rights and terms.

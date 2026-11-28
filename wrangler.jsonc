@@ -3,6 +3,15 @@
   "main": "worker/index.js",
   "compatibility_date": "2026-11-26",
   "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1,
+      "persist": false
+    }
+  },
   "ratelimits": [
     {
       "name": "PAIRING_RATE_LIMITER",

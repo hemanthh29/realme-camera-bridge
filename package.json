@@ -1,9 +1,10 @@
 {
-  "name": "sites-worker-esm-starter",
+  "name": "realme-camera-bridge",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "bash scripts/build.sh",
+    "package:tv": "bash scripts/package-tv-app.sh",
     "validate": "node scripts/validate-artifact.mjs"
   }
 }
