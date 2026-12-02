@@ -720,12 +720,13 @@ async function handleSmartThings(body, env) {
             if (callbackResult.delivered) await new Promise((resolve) => setTimeout(resolve, 200));
           }
           const sessionId = await smartThingsSessionId(streamId);
+          const linkId = tuyaLinkIdForSession(sessionId);
           const exchange = await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "offer", {
             mode: "webrtc",
             sdp: tuyaOffer.sdp,
             stream_type: 1,
             auth: config.auth,
-          }, "answer");
+          }, "answer", linkId);
           const audioAdjustedAnswer = pcmuOffer.pcmuAdded
             ? rejectAddedAudioInAnswer(exchange.answer, offer)
             : exchange.answer;
@@ -850,6 +851,7 @@ async function handleSmartThings(body, env) {
             }
           }
           const config = await getWebRtcConfig();
+          const linkId = tuyaLinkIdForSession(sessionId);
           console.info(JSON.stringify({
             source: "smartthings_sdp_probe",
             event: "client_ice_received",
@@ -861,7 +863,7 @@ async function handleSmartThings(body, env) {
           const exchange = await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "candidate", {
             mode: "webrtc",
             candidate: candidate.replace(/^a=/, "").trim(),
-          }, "candidate");
+          }, "candidate", linkId);
           console.info(JSON.stringify({
             source: "smartthings_sdp_probe",
             event: "client_ice_exchange_completed",
@@ -938,9 +940,10 @@ async function handleSmartThings(body, env) {
               }
             }
             const config = await getWebRtcConfig();
+            const linkId = tuyaLinkIdForSession(sessionId);
             await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "disconnect", {
               mode: "webrtc",
-            }, null);
+            }, null, linkId);
             states.push({
               component: "main",
               capability: "st.webrtc",
@@ -1912,11 +1915,19 @@ async function smartThingsSessionId(streamId) {
   return hex(new Uint8Array(digest)).slice(0, 32).toLowerCase();
 }
 
-async function tuyaWebRtcExchange(camera, webRtcConfig, tuyaToken, env, sessionId, type, message, expectedType) {
+function tuyaLinkIdForSession(sessionId) {
+  if (typeof sessionId !== "string" || !/^[a-f0-9]{32}$/i.test(sessionId)) return "rme360";
+  // Keep the Tuya MQTT link ID stable across offer, candidate, and disconnect
+  // messages for one stream while isolating concurrent SmartThings sessions.
+  const numericId = Number.parseInt(sessionId.slice(0, 12), 16) % 100_000_000;
+  return String(numericId).padStart(8, "0");
+}
+
+async function tuyaWebRtcExchange(camera, webRtcConfig, tuyaToken, env, sessionId, type, message, expectedType, linkId = "rme360") {
   const uid = await withTuyaDiagnosticStage("camera_uid", () => getTuyaCameraUid(camera, tuyaToken, env));
   const mqttConfig = await withTuyaDiagnosticStage("mqtt_access_config", () => tuyaRequest("POST", "/v1.0/open-hub/access/config", {
     uid,
-    link_id: "rme360",
+    link_id: linkId,
     link_type: "mqtt",
     topics: "ipc",
   }, tuyaToken, env));

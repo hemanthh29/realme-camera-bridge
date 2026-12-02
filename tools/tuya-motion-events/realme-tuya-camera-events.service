@@ -1,0 +1,23 @@
+[Unit]
+Description=Tuya camera event consumer for Realme Camera Bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tuya-events
+Group=tuya-events
+WorkingDirectory=/opt/realme-tuya-camera-events
+EnvironmentFile=/etc/realme-tuya-camera-events.env
+ExecStart=/opt/realme-tuya-camera-events/.venv/bin/python /opt/realme-tuya-camera-events/consumer.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

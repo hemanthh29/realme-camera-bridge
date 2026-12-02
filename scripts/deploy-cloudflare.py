@@ -48,6 +48,18 @@ def require_private(path):
 
 
 def runtime_secrets(worker_name="realme-camera-bridge"):
+    if worker_name == "realme-camera-events":
+        event_secrets_file = SECURE_DIR / "tv-motion-events-secrets.json"
+        event_secrets = read_json(event_secrets_file)
+        require_private(event_secrets_file)
+        if any(not isinstance(event_secrets.get(key), str) or len(event_secrets[key]) < 32
+               for key in ("ingest_token", "read_token")):
+            raise DeployError("TV event Worker ingest/read tokens are missing or invalid.")
+        return [
+            {"type": "secret_text", "name": "EVENTS_INGEST_TOKEN", "text": event_secrets["ingest_token"]},
+            {"type": "secret_text", "name": "EVENTS_READ_TOKEN", "text": event_secrets["read_token"]},
+        ]
+
     oauth = read_json(WORK / "oauth-config.json")
     cameras = read_json(WORK / "camera-config.json")
     smartthings = read_json(SMARTTHINGS_FILE)
@@ -214,6 +226,54 @@ def multipart(metadata, module):
     return data, f"multipart/form-data; boundary={boundary}"
 
 
+def latest_migration_tag(account, worker_name, api_token):
+    base = account + "/workers/scripts/" + worker_name + "/versions"
+    page = cloudflare_request("GET", base + "?per_page=1", api_token)
+    items = page.get("items", []) if isinstance(page, dict) else []
+    if not items:
+        return None
+    version_id = items[0].get("id")
+    if not isinstance(version_id, str) or not version_id:
+        raise DeployError("Could not read the current Worker version for migration planning.")
+    version = cloudflare_request("GET", base + "/" + version_id, api_token)
+    runtime = (version.get("resources") or {}).get("script_runtime") or {}
+    return runtime.get("migration_tag")
+
+
+def migration_metadata(config, account, worker_name, api_token):
+    migrations = config.get("migrations", [])
+    if not migrations:
+        return None
+    if not isinstance(migrations, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("tag"), str) or not item.get("tag")
+        for item in migrations
+    ):
+        raise DeployError("Worker migrations must be an ordered list with a tag on each step.")
+    tags = [item["tag"] for item in migrations]
+    if len(tags) != len(set(tags)):
+        raise DeployError("Worker migration tags must be unique.")
+
+    current_tag = latest_migration_tag(account, worker_name, api_token)
+    if current_tag == tags[-1]:
+        return None
+    start = 0
+    if current_tag:
+        if current_tag not in tags:
+            raise DeployError("The deployed Durable Object migration tag is missing from this config.")
+        start = tags.index(current_tag) + 1
+    pending = migrations[start:]
+    if not pending:
+        return None
+
+    steps = [{key: value for key, value in item.items() if key != "tag"} for item in pending]
+    if len(steps) == 1:
+        return {**steps[0], "new_tag": pending[-1]["tag"], **({"old_tag": current_tag} if current_tag else {})}
+    result = {"new_tag": pending[-1]["tag"], "steps": steps}
+    if current_tag:
+        result["old_tag"] = current_tag
+    return result
+
+
 def main():
     if not ACCESS_FILE.exists():
         raise DeployError(
@@ -249,10 +309,19 @@ def main():
     if not isinstance(subdomain, str) or not re.fullmatch(r"[a-z0-9-]+", subdomain):
         raise DeployError("Set up the account's workers.dev subdomain in Cloudflare, then run this again.")
 
+    durable_bindings = [
+        {
+            "type": "durable_object_namespace",
+            "name": item["name"],
+            "class_name": item["class_name"],
+        }
+        for item in config.get("durable_objects", {}).get("bindings", [])
+    ]
     metadata = {
         "main_module": "index.js",
         "compatibility_date": compatibility_date,
         **({"observability": config["observability"]} if isinstance(config.get("observability"), dict) else {}),
+        **({"migrations": migration} if (migration := migration_metadata(config, account, worker_name, api_token)) else {}),
         "bindings": runtime + [
             {"type": "plain_text", "name": key, "text": str(value)}
             for key, value in config.get("vars", {}).items()
@@ -266,7 +335,7 @@ def main():
         ] + [
             {"type": "ratelimit", **item}
             for item in config.get("ratelimits", [])
-        ],
+        ] + durable_bindings,
     }
     module_path = PROJECT / main_path.removeprefix("./")
     body, content_type = multipart(metadata, module_path.read_bytes())

@@ -3,89 +3,150 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <meta name="theme-color" content="#071a34">
+  <meta name="theme-color" content="#06172f">
   <title>Realme Camera Bridge</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <main id="pair-screen" class="pair-screen hidden" aria-labelledby="pair-title">
-    <section class="pair-card">
-      <div class="brand-row"><span class="brand-icon" aria-hidden="true">◉</span><span>REALME CAMERA BRIDGE</span></div>
-      <p class="eyebrow">FIRST TIME SETUP</p>
-      <h1 id="pair-title">Connect your cameras</h1>
-      <p class="pair-intro">Enter the bridge address and the one-time pairing code shown by your bridge.</p>
-      <form id="pair-form">
-        <label for="bridge-url">Bridge URL</label>
-        <input id="bridge-url" name="bridgeUrl" type="url" autocomplete="url" spellcheck="false" required>
-        <label for="pairing-code">Pairing code</label>
-        <input id="pairing-code" name="pin" type="password" inputmode="text" autocomplete="one-time-code" required>
-        <p id="pair-error" class="error-message" role="alert" aria-live="polite"></p>
-        <div class="pair-actions">
-          <button id="pair-refresh" class="button secondary" type="button">Refresh</button>
-          <button class="button primary" type="submit">Submit</button>
-        </div>
+  <main id="dashboard" class="screen picker-screen">
+    <header class="topline">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">◉</span><span>REALME CAMERA BRIDGE</span></div>
+      <div class="header-actions">
+        <button class="header-tool" id="live-errors" type="button" hidden>Live errors</button>
+        <button class="header-tool" id="open-settings" type="button"><span class="settings-icon" aria-hidden="true">⚙</span>Settings</button>
+      </div>
+    </header>
+
+    <section class="content" aria-labelledby="page-title">
+      <div class="intro">
+        <p class="eyebrow">Camera views</p>
+        <h1 id="page-title">Choose what to watch</h1>
+        <p class="intro-copy">Open one camera or view both together.</p>
+      </div>
+
+      <form class="connection-panel" id="connection-form" autocomplete="off" hidden>
+        <label class="field url-field" for="bridge-url">
+          <span class="field-label">Bridge URL</span>
+          <input class="text-input" id="bridge-url" name="bridgeUrl" type="url" value="https://realme-camera-tv.hemanthgamasu000.workers.dev" placeholder="Press Select to enter URL" spellcheck="false" readonly title="Press Select to edit">
+        </label>
+        <button class="quiet-button refresh-button" id="pair-refresh" type="button">Refresh</button>
+        <label class="field pair-field" for="pairing-code">
+          <span class="field-label">Pairing code</span>
+          <input class="text-input" id="pairing-code" name="pin" type="text" placeholder="Press Select to enter code" inputmode="text" spellcheck="false" readonly title="Press Select to edit">
+        </label>
+        <button class="primary-button submit-button" type="submit">Submit</button>
+        <p class="pair-error" id="pair-error" role="status" aria-live="polite"></p>
       </form>
-      <div class="pair-bottom"><span id="pair-compat">Checking TV support…</span><button id="pair-errors" class="text-button" type="button">Live errors</button></div>
+      <p class="control-note" id="developer-note" hidden><span class="note-dot" aria-hidden="true"></span>Pair to check camera status and send diagnostic reports · Live video uses the TV app player</p>
+
+      <div class="cards" id="camera-cards" aria-label="Choose a camera view">
+        <button class="camera-card is-selected" id="door-card" type="button" data-view="door">
+          <span class="thumb" aria-label="Man Door camera thumbnail"><span class="thumb-tag">Man Door</span></span>
+          <span class="card-text">
+            <span class="card-kicker">Camera</span>
+            <span class="card-title">Man Door Camera</span>
+            <span class="card-description">Open the front entrance view</span>
+            <span class="card-statuses"><span class="camera-status is-unknown" id="door-status" data-camera-status="door">Status unavailable</span></span>
+          </span>
+          <span class="card-action" aria-hidden="true"><span class="play-icon"></span></span>
+        </button>
+
+        <button class="camera-card" id="gate-card" type="button" data-view="gate">
+          <span class="thumb gate" aria-label="Gate camera thumbnail"><span class="thumb-tag">Gate</span></span>
+          <span class="card-text">
+            <span class="card-kicker">Camera</span>
+            <span class="card-title">Gate Camera</span>
+            <span class="card-description">Open the gate view</span>
+            <span class="card-statuses"><span class="camera-status is-unknown" id="gate-status" data-camera-status="gate">Status unavailable</span></span>
+          </span>
+          <span class="card-action" aria-hidden="true"><span class="play-icon"></span></span>
+        </button>
+
+        <button class="camera-card" id="home-cctv-tile" type="button" data-view="multi">
+          <span class="thumb multi" aria-label="Two-camera thumbnail"><span class="mini-scene"></span><span class="mini-scene"></span><span class="thumb-tag">Two cameras</span></span>
+          <span class="card-text">
+            <span class="card-kicker">Two cameras</span>
+            <span class="card-title">Multi View</span>
+            <span class="card-description">Watch Man Door and Gate side by side</span>
+            <span class="card-statuses">
+              <span class="camera-status is-unknown" id="multi-door-status">Man Door · Unknown</span>
+              <span class="camera-status is-unknown" id="multi-gate-status">Gate · Unknown</span>
+            </span>
+          </span>
+          <span class="card-action" aria-hidden="true"><span class="play-icon"></span></span>
+        </button>
+      </div>
     </section>
+
+    <footer class="footer">
+      <div class="key-hints" aria-label="Navigation controls">
+        <span class="key-hint"><kbd>↑</kbd><kbd>↓</kbd> Choose a view</span>
+        <span class="key-hint"><kbd>Enter</kbd> Open</span>
+        <span class="key-hint"><kbd>Mouse</kbd> Select</span>
+      </div>
+      <div class="demo-note">Cloudflare bridge status is shown on each camera card.</div>
+    </footer>
+
+    <div class="dialog-backdrop" id="errors-panel" hidden>
+      <section class="error-dialog" role="dialog" aria-modal="true" aria-labelledby="errors-title">
+        <div class="dialog-heading">
+          <div><p class="eyebrow">Bridge diagnostics</p><h2 id="errors-title">Live errors</h2></div>
+          <button class="quiet-button dialog-close" id="close-errors" type="button" aria-label="Close live errors">×</button>
+        </div>
+        <p>Send recent app diagnostics to the configured bridge. Pairing codes and media credentials are excluded.</p>
+        <div class="error-box" id="error-log" aria-live="polite">No errors recorded in this session.</div>
+        <p class="report-note">The report includes app events and online/offline camera status. It excludes pairing codes, access tokens, video, SDP, and ICE credentials.</p>
+        <div class="error-actions">
+          <button class="quiet-button" id="clear-log" type="button">Clear report</button>
+          <button class="primary-button" id="save-log" type="button">Send report</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="dialog-backdrop" id="settings-backdrop" hidden>
+      <section class="error-dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="dialog-heading">
+          <div><p class="eyebrow">Preferences</p><h2 id="settings-title">Settings</h2></div>
+          <button class="quiet-button dialog-close" id="close-settings" type="button" aria-label="Close settings">×</button>
+        </div>
+        <div class="setting-list">
+          <div class="setting-row">
+            <div><h3>Developer mode</h3><p>Show Bridge URL, pairing code, Refresh, and Submit controls.</p></div>
+            <button class="mode-switch" id="developer-mode" type="button" role="switch" aria-checked="false" aria-label="Developer mode"><span class="switch-knob" aria-hidden="true"></span></button>
+          </div>
+          <div class="setting-row">
+            <div><h3>Debug mode</h3><p>Show the Live errors button on the camera picker.</p></div>
+            <button class="mode-switch" id="debug-mode" type="button" role="switch" aria-checked="false" aria-label="Debug mode"><span class="switch-knob" aria-hidden="true"></span></button>
+          </div>
+          <div class="setting-row" id="hd-probe-row">
+            <div><h3>HD H.265 playback</h3><p>Use Tuya’s main H.265 stream in a single-camera view.</p></div>
+            <button class="mode-switch" id="hd-probe-mode" type="button" role="switch" aria-checked="false" aria-label="HD H.265 playback"><span class="switch-knob" aria-hidden="true"></span></button>
+          </div>
+          <div class="setting-row" id="native-hd-track-row">
+            <div><h3>Native HD track test</h3><p>Try the TV’s WebRTC H.265 video track with Tuya’s main-stream signaling handshake.</p></div>
+            <button class="mode-switch" id="native-hd-track-mode" type="button" role="switch" aria-checked="false" aria-label="Native HD track test" disabled><span class="switch-knob" aria-hidden="true"></span></button>
+          </div>
+        </div>
+        <div class="error-box settings-note">When enabled, HD is tested only in a single-camera view. Turn off Native HD track test to use Tuya’s current HD MediaSource route. Multi View uses the regular stream.</div>
+      </section>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </main>
 
-  <main id="dashboard" class="screen hidden">
-    <header class="topbar">
-      <div class="brand-row"><span class="brand-icon" aria-hidden="true">◉</span><div><strong>Home</strong><small>REALME CAMERA BRIDGE</small></div></div>
-      <div class="toolbar">
-        <span id="bridge-state" class="bridge-state"><i></i><span>Connecting</span></span>
-        <button id="refresh-button" class="button toolbar-button" type="button" aria-label="Refresh cameras">↻ <span>Refresh</span></button>
-        <button id="url-button" class="button toolbar-button" type="button" aria-label="Bridge URL settings">URL</button>
-        <button id="errors-button" class="button toolbar-button" type="button">Live errors <b id="error-count" class="error-count hidden">0</b></button>
-      </div>
+  <section id="player-screen" class="player-screen" aria-label="Live camera player" aria-hidden="true">
+    <header class="player-header">
+      <h2 id="player-title" class="player-title">Man Door Camera</h2>
+      <nav class="player-view-nav" aria-label="Switch camera view">
+        <button class="player-view-tab" type="button" data-player-view="door" aria-pressed="false">Man Door</button>
+        <button class="player-view-tab" type="button" data-player-view="gate" aria-pressed="false">Gate</button>
+        <button class="player-view-tab" type="button" data-player-view="multi" aria-pressed="false">Multi View</button>
+      </nav>
+      <button class="back-button" id="back-button" type="button">Back to cameras</button>
     </header>
-
-    <section id="url-panel" class="url-panel hidden" aria-label="Bridge URL settings">
-      <label for="settings-url">Bridge URL</label>
-      <input id="settings-url" type="url" spellcheck="false">
-      <button id="save-url" class="button primary" type="button">Save</button>
-      <button id="unpair-button" class="button subtle" type="button">Unpair</button>
-    </section>
-
-    <section class="home-content">
-      <div class="section-title"><div><p class="eyebrow">LIFE</p><h1>Your cameras</h1></div><span id="camera-count" class="subtle-label">Loading…</span></div>
-      <button id="home-cctv-tile" class="home-tile" type="button">
-        <span class="tile-icon home-camera-icon" aria-hidden="true">◉</span>
-        <span class="tile-copy"><strong>Home CCTV</strong><small id="group-subtitle">All cameras · Live multi-view</small></span>
-        <span id="group-count" class="tile-count">—</span>
-        <span class="tile-chevron" aria-hidden="true">›</span>
-      </button>
-
-      <div class="section-title living-title"><div><p class="eyebrow">ROOM</p><h2>Living room</h2></div></div>
-      <div id="camera-grid" class="camera-grid" aria-label="Individual cameras"></div>
-      <div id="empty-cameras" class="empty-state hidden">
-        <span class="empty-icon" aria-hidden="true">◉</span><strong>No cameras found</strong>
-        <span>Check that your Smart Life cameras are connected to the Tuya project used by the bridge.</span>
-        <button id="empty-refresh" class="button secondary" type="button">Refresh</button>
-      </div>
-    </section>
-    <footer class="dashboard-footer"><span>Use the remote arrows to move; press OK to open.</span><span id="dashboard-message">Ready</span></footer>
-  </main>
-
-  <main id="player-screen" class="screen player-screen hidden">
-    <header class="player-topbar">
-      <button id="back-button" class="button back-button" type="button" aria-label="Back to camera dashboard">‹ <span>Home CCTV</span></button>
-      <div class="player-title"><strong id="player-title">Home CCTV</strong><small id="player-subtitle">Connecting cameras…</small></div>
-      <div class="toolbar player-toolbar">
-        <button id="player-errors-button" class="button toolbar-button" type="button">Live errors <b id="player-error-count" class="error-count hidden">0</b></button>
-        <button id="stop-all-button" class="button toolbar-button" type="button">Stop</button>
-      </div>
-    </header>
-    <section id="player-grid" class="player-grid" aria-label="Live camera feeds"></section>
-  </main>
-
-  <section id="errors-panel" class="errors-panel hidden" role="dialog" aria-modal="true" aria-labelledby="errors-title">
-    <div class="errors-head"><div><p class="eyebrow">CONNECTION REPORT</p><h2 id="errors-title">Live errors</h2></div><button id="close-errors" class="button close-button" type="button" aria-label="Close live errors">×</button></div>
-    <p class="errors-note">Live setup and playback events from this TV. Pairing codes, tokens, SDP and ICE credentials are excluded.</p>
-    <ol id="error-log" class="error-log"></ol>
-    <div class="errors-actions"><button id="save-log" class="button secondary" type="button">Save report</button><button id="clear-log" class="button subtle" type="button">Clear</button></div>
+    <div class="preview-grid" id="player-grid" aria-label="Live camera feeds"></div>
   </section>
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="hevc-mse.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

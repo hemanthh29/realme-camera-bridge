@@ -30,6 +30,7 @@ const SMARTTHINGS_OAUTH_SCOPE = "camera_access";
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_CONTROLLED_PEER_RESPONSE_BYTES = 256 * 1024;
 const CONTROLLED_PEER_TIMEOUT_MS = 12_000;
+const AUDIO_RELAY_TICKET_LIFETIME_SECONDS = 6 * 60 * 60;
 const AUTH_PAGE_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
@@ -446,8 +447,50 @@ async function handleTvApi(request, url, env) {
   if (!["GET", "POST"].includes(request.method)) {
     return tvApiJson({ error: "method_not_allowed" }, 405);
   }
+  if (url.pathname.startsWith("/tv/api/audio/source/")) {
+    return handleTvAudioSourceApi(request, url, env);
+  }
   const identity = await verifyTvAppAccessToken(request, env);
   if (!identity) return tvApiJson({ error: "unauthorized" }, 401);
+
+  if (url.pathname === "/tv/api/audio/config" && request.method === "GET") {
+    const gatewayUrl = getAudioGatewayUrl(env);
+    console.info(JSON.stringify({
+      source: "tv_app_api",
+      event: "audio_gateway_config",
+      enabled: Boolean(gatewayUrl),
+    }));
+    return tvApiJson({ enabled: Boolean(gatewayUrl), ...(gatewayUrl ? { gatewayUrl } : {}) });
+  }
+
+  if (url.pathname === "/tv/api/audio/ticket" && request.method === "POST") {
+    let body;
+    try {
+      body = await readJson(request);
+    } catch (error) {
+      const status = error instanceof RequestSizeError ? 413 : 400;
+      return tvApiJson({ error: status === 413 ? "request_too_large" : "invalid_request" }, status);
+    }
+    const cameraId = body?.cameraId;
+    const streamId = body?.streamId;
+    if (!getConfiguredTvCamera(cameraId, env)) return tvApiJson({ error: "camera_not_found" }, 404);
+    if (typeof streamId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(streamId)) {
+      return tvApiJson({ error: "invalid_session" }, 400);
+    }
+    const gatewayUrl = getAudioGatewayUrl(env);
+    if (!gatewayUrl) return tvApiJson({ error: "audio_gateway_disabled" }, 404);
+    const expiresAt = nowSeconds() + AUDIO_RELAY_TICKET_LIFETIME_SECONDS;
+    const ticket = await signPayload({
+      type: "tv_audio_relay_ticket",
+      platform: "tizen_tv",
+      sub: env.GOOGLE_HOME_ACCOUNT_ID,
+      cameraId,
+      streamId,
+      exp: expiresAt,
+      nonce: crypto.randomUUID(),
+    }, env.OAUTH_SIGNING_SECRET);
+    return tvApiJson({ ticket, expiresAt, gatewayUrl });
+  }
 
   if (url.pathname === "/tv/api/report" && request.method === "POST") {
     let body;
@@ -526,6 +569,9 @@ async function handleTvApi(request, url, env) {
     const camera = getConfiguredTvCamera(body?.cameraId, env);
     const streamId = body?.streamId;
     const offer = body?.sdp;
+    const hdHevcProbe = body?.videoMode === "hd-h265-probe";
+    const hdNativeTrackTest = body?.videoMode === "hd-h265-native-track-test";
+    const hdHevcMode = hdHevcProbe || hdNativeTrackTest;
     if (!camera || typeof streamId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(streamId) ||
         typeof offer !== "string" || offer.length > 48 * 1024 ||
         !offer.startsWith("v=0") || !/\nm=video\s/i.test(offer.replace(/\r/g, ""))) {
@@ -534,18 +580,60 @@ async function handleTvApi(request, url, env) {
     try {
       const tuyaToken = await getTuyaAccessToken(env);
       const config = await getTuyaWebRtcConfig(camera, tuyaToken, env);
-      const pcmuOffer = addPcmuForTuya(offer);
+      const videoCapability = summarizeTuyaVideoCapability(config);
+      const mainHevcStream = videoCapability.streams?.find((stream) =>
+        stream.streamType === 2 && stream.codecType === 4 && stream.width >= 1280 && stream.height >= 720,
+      );
+      if (hdHevcMode && !mainHevcStream) {
+        const error = new Error("Tuya did not advertise an HD H.265 stream");
+        error.safeStage = "video_capability";
+        error.safeReason = "main_h265_not_advertised";
+        throw error;
+      }
+      console.info(JSON.stringify({
+        source: "tv_app_api",
+        event: "video_stream_requested",
+        streamType: hdHevcMode ? 0 : 1,
+        streamSelection: hdNativeTrackTest ? "main-h265-native-track-test" : hdHevcProbe ? "main-h265-probe" : "sub-stream",
+        tuyaVideoCapability: videoCapability,
+      }));
+      const hasActiveAudioOffer = parseMediaSections(offer).sections.some(
+        (section) => section.kind === "audio" && section.port !== "0",
+      );
+      // Preserve the TV browser's negotiated audio codecs for this experiment.
+      // Injecting PCMU made the camera answer incompatible with the TV offer.
+      const pcmuOffer = hasActiveAudioOffer
+        ? { sdp: offer, pcmuAdded: false }
+        : addPcmuForTuya(offer);
       const tuyaOffer = addBundleForTuya(pcmuOffer.sdp);
       const sessionId = await smartThingsSessionId(streamId);
       const exchange = await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "offer", {
         mode: "webrtc",
         sdp: tuyaOffer.sdp,
-        stream_type: 1,
         auth: config.auth,
+        ...(hdHevcProbe
+          ? {
+              // Tuya main H.265 streams use stream_type 0 and its fmp4Stream data channel.
+              stream_type: 0,
+              datachannel_enable: true,
+              token: getTuyaIceServers(config),
+            }
+          : hdNativeTrackTest
+          ? {
+              // Keep Tuya's known main-stream handshake active while checking whether
+              // the camera also sends H.265 as a negotiated WebRTC video track.
+              stream_type: 0,
+              datachannel_enable: true,
+              token: getTuyaIceServers(config),
+            }
+          : {
+              // Keep the working H.264 sub-stream as the default playback route.
+              stream_type: 1,
+            }),
       }, "answer", tuyaLinkIdForSession(sessionId));
-      const audioAdjustedAnswer = pcmuOffer.pcmuAdded
-        ? rejectAddedAudioInAnswer(exchange.answer, offer, { preserveSingleBundleTag: true })
-        : exchange.answer;
+      const repairedAnswer = repairTuyaSdpLineBreaks(exchange.answer);
+      const conformedAnswer = conformTuyaAnswerToOffer(repairedAnswer.sdp, offer);
+      const audioAdjustedAnswer = conformedAnswer.sdp;
       const h264Alignment = alignH264ProfileToOffer(audioAdjustedAnswer, offer);
       const candidateEmbeddedAnswer = embedTuyaCandidatesInVideoSdp(h264Alignment.sdp, exchange.candidates);
       const target = getDeviceIceTarget(candidateEmbeddedAnswer.sdp);
@@ -560,11 +648,21 @@ async function handleTvApi(request, url, env) {
       console.info(JSON.stringify({
         source: "tv_app_api",
         event: "offer_answer_ready",
+        requestedVideoStream: hdNativeTrackTest ? "main-h265-native-track-test" : hdHevcProbe ? "main-h265-probe" : "sub-h264",
+        tuyaVideoCapability: videoCapability,
         offer: summarizeSdp(offer),
+        tuyaAnswer: summarizeSdp(repairedAnswer.sdp),
         answer: summarizeSdp(candidateEmbeddedAnswer.sdp),
         candidateCount: exchange.candidates.length,
         extraCandidateCount: extraCandidates.length,
+        repairedSdpBoundaries: repairedAnswer.repairedBoundaries,
+        answerMediaOrder: conformedAnswer.answerMediaOrder,
+        tvMediaOrder: conformedAnswer.tvMediaOrder,
+        rejectedMediaKinds: conformedAnswer.rejectedMediaKinds,
+        acceptedMediaCodecs: conformedAnswer.acceptedMediaCodecs,
+        inheritedBundleTransports: conformedAnswer.inheritedBundleTransports,
         pcmuAddedForTuya: pcmuOffer.pcmuAdded,
+        audioOfferMode: hasActiveAudioOffer ? "pass-through" : "not-offered",
         bundleAddedForTuya: tuyaOffer.bundleAdded,
         h264ProfileChanged: h264Alignment.changed,
       }));
@@ -688,12 +786,43 @@ function sanitizeTvAppReport(value) {
     createdAt: shortText(value.createdAt, 48),
     userAgent: shortText(value.userAgent, 256),
     bridgeHost: shortText(value.bridgeHost, 255),
-    activeCameras: value.activeCameras.map((camera) => ({
-      name: shortText(camera?.name, 100),
-      signalingState: shortText(camera?.signalingState, 40),
-      iceConnectionState: shortText(camera?.iceConnectionState, 40),
-      connectionState: shortText(camera?.connectionState, 40),
-    })),
+    activeCameras: value.activeCameras.map((camera) => {
+      const safeCount = (input) => Number.isSafeInteger(input) && input >= 0
+        ? Math.min(input, 1_000_000_000_000)
+        : 0;
+      const safe = {
+        name: shortText(camera?.name, 100),
+        signalingState: shortText(camera?.signalingState, 40),
+        iceConnectionState: shortText(camera?.iceConnectionState, 40),
+        connectionState: shortText(camera?.connectionState, 40),
+      };
+      if (camera?.hdProbe === true) {
+        safe.hdProbe = true;
+        safe.dataChannelState = ["connecting", "open", "closing", "closed"].includes(camera.dataChannelState)
+          ? camera.dataChannelState
+          : null;
+        safe.dataChannelErrorSeen = camera.dataChannelErrorSeen === true;
+        safe.dataChannelCloseSeen = camera.dataChannelCloseSeen === true;
+        for (const key of [
+          "dataChannelBinaryPacketCount", "dataChannelBinaryBytes", "dataChannelVideoPacketCount",
+          "dataChannelVideoBytes", "dataChannelAudioPacketCount",
+        ]) safe[key] = safeCount(camera[key]);
+        const capabilities = camera.hdPlaybackCapabilities;
+        if (capabilities && typeof capabilities === "object") {
+          safe.hdPlaybackCapabilities = {
+            webrtcVideoCodecs: Array.isArray(capabilities.webrtcVideoCodecs)
+              ? capabilities.webrtcVideoCodecs
+                .filter((codec) => ["video/h264", "video/h265"].includes(codec))
+                .slice(0, 4)
+              : [],
+            mediaSourceAvailable: capabilities.mediaSourceAvailable === true,
+            mseHvc1: capabilities.mseHvc1 === true,
+            mseHev1: capabilities.mseHev1 === true,
+          };
+        }
+      }
+      return safe;
+    }),
     logs: value.logs.map((entry) => ({
       time: shortText(entry?.time, 48),
       message: redact(entry?.message),
@@ -721,6 +850,179 @@ async function verifyTvAppAccessToken(request, env) {
   if (!payload || payload.type !== "tv_app_access_token" || payload.platform !== "tizen_tv" ||
       payload.exp < nowSeconds() || payload.sub !== env.GOOGLE_HOME_ACCOUNT_ID) return null;
   return payload.sub;
+}
+
+function getAudioGatewayUrl(env) {
+  const value = typeof env.AUDIO_GATEWAY_URL === "string" ? env.AUDIO_GATEWAY_URL.trim() : "";
+  if (!value) return "";
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return "";
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+async function verifyAudioRelayTicket(request, env, cameraId, streamId, allowExpired = false) {
+  const match = /^Bearer ([A-Za-z0-9_.-]+)$/.exec(request.headers.get("Authorization") || "");
+  if (!match) return false;
+  const payload = await verifyPayload(match[1], env.OAUTH_SIGNING_SECRET);
+  const now = nowSeconds();
+  return Boolean(payload && payload.type === "tv_audio_relay_ticket" && payload.platform === "tizen_tv" &&
+    payload.sub === env.GOOGLE_HOME_ACCOUNT_ID && payload.cameraId === cameraId && payload.streamId === streamId &&
+    Number.isInteger(payload.exp) && (payload.exp >= now || (allowExpired && payload.exp + 24 * 60 * 60 >= now)));
+}
+
+async function handleTvAudioSourceApi(request, url, env) {
+  if (request.method !== "POST") return tvApiJson({ error: "method_not_allowed" }, 405);
+  const allowedPaths = new Set([
+    "/tv/api/audio/source/ice-config",
+    "/tv/api/audio/source/offer",
+    "/tv/api/audio/source/candidate",
+    "/tv/api/audio/source/end",
+  ]);
+  if (!allowedPaths.has(url.pathname)) return tvApiJson({ error: "not_found" }, 404);
+  let body;
+  try {
+    body = await readJson(request);
+  } catch (error) {
+    const status = error instanceof RequestSizeError ? 413 : 400;
+    return tvApiJson({ error: status === 413 ? "request_too_large" : "invalid_request" }, status);
+  }
+
+  const cameraId = body?.cameraId;
+  const streamId = body?.streamId;
+  const camera = getConfiguredTvCamera(cameraId, env);
+  if (!camera) return tvApiJson({ error: "camera_not_found" }, 404);
+  if (typeof streamId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(streamId)) {
+    return tvApiJson({ error: "invalid_session" }, 400);
+  }
+  const isEnd = url.pathname === "/tv/api/audio/source/end";
+  if (!await verifyAudioRelayTicket(request, env, cameraId, streamId, isEnd)) {
+    return tvApiJson({ error: "unauthorized" }, 401);
+  }
+
+  const tuyaToken = await getTuyaAccessToken(env).catch(() => "");
+  if (!tuyaToken) return tvApiJson({ error: "camera_signaling_unavailable" }, 502);
+  try {
+    const config = await getTuyaWebRtcConfig(camera, tuyaToken, env);
+    const sessionId = await smartThingsSessionId(streamId);
+    const linkId = await tuyaAudioSourceLinkIdForStream(streamId, sessionId);
+
+    if (url.pathname === "/tv/api/audio/source/ice-config") {
+      const iceServers = getTuyaIceServers(config).map(({ urls, username, credential }) => ({
+        urls,
+        ...(username ? { username } : {}),
+        ...(credential ? { credential } : {}),
+      }));
+      return tvApiJson({ iceServers });
+    }
+
+    if (url.pathname === "/tv/api/audio/source/offer") {
+      const offer = body?.sdp;
+      if (typeof offer !== "string" || offer.length > 48 * 1024 || !offer.startsWith("v=0")) {
+        return tvApiJson({ error: "invalid_offer" }, 400);
+      }
+      const offerSections = parseMediaSections(offer).sections;
+      const audioOnlyOffer = offerSections.length === 1 && offerSections[0].kind === "audio";
+      const bundledAvOffer = offerSections.length === 2 &&
+        offerSections[0].kind === "audio" && offerSections[1].kind === "video";
+      if ((!audioOnlyOffer && !bundledAvOffer) || offerSections[0].port === "0" ||
+          (bundledAvOffer && offerSections[1].port === "0")) {
+        return tvApiJson({ error: "audio_or_bundled_av_offer_required" }, 400);
+      }
+      const exchange = await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "offer", {
+        mode: "webrtc",
+        sdp: offer,
+        // Tuya's stream_type selects video quality, not audio mode. Keep the
+        // documented default sub-stream selector while negotiating audio.
+        // The standalone app's direct video leg is unchanged.
+        stream_type: 1,
+        auth: config.auth,
+      }, "answer", linkId);
+      const repaired = repairTuyaSdpLineBreaks(exchange.answer).sdp;
+      const answerSections = parseMediaSections(repaired).sections;
+      const answerAudio = answerSections[0];
+      if (answerSections.length !== offerSections.length || answerAudio?.kind !== "audio" || answerAudio.port === "0" ||
+          (bundledAvOffer && answerSections[1]?.kind !== "video")) {
+        throw Object.assign(new Error("Tuya returned an incompatible audio answer"), {
+          safeStage: "audio_answer_validation",
+          safeReason: "incompatible_media_sections",
+        });
+      }
+      const answerBlock = splitSdpMediaBlocks(repaired).blocks[0];
+      const offerBlock = splitSdpMediaBlocks(offer).blocks[0];
+      if (!commonSdpPayloads(answerBlock, offerBlock).length) {
+        throw Object.assign(new Error("Tuya and the media gateway have no common audio codec"), {
+          safeStage: "audio_answer_validation",
+          safeReason: "no_common_audio_codec",
+        });
+      }
+      const candidates = [...new Set(exchange.candidates.map((candidate) => candidate.trim()).filter(Boolean))]
+        .map((candidate) => ({
+          candidate,
+          sdpMid: answerAudio.mid || "0",
+          sdpMLineIndex: answerAudio.index,
+        }));
+      console.info(JSON.stringify({
+        source: "tv_app_api",
+        event: "audio_source_offer_answer_ready",
+        offer: summarizeSdp(offer),
+        answer: summarizeSdp(repaired),
+        candidateCount: candidates.length,
+        offerMediaKinds: offerSections.map((section) => section.kind),
+        answerMediaKinds: answerSections.map((section) => section.kind),
+        streamType: 1,
+        tuyaAudioCapability: summarizeTuyaAudioCapability(config),
+        linkId,
+      }));
+      return tvApiJson({ type: "answer", sdp: repaired, candidates });
+    }
+
+    if (url.pathname === "/tv/api/audio/source/candidate") {
+      const candidate = typeof body?.candidate === "string" ? body.candidate.replace(/^a=/i, "").trim() : "";
+      if (!candidate || candidate.length > 2048 || /[\r\n]/.test(candidate) || !/^candidate:\S+/i.test(candidate)) {
+        return tvApiJson({ error: "invalid_candidate" }, 400);
+      }
+      const exchange = await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "candidate", {
+        mode: "webrtc",
+        candidate,
+      }, "candidate", linkId);
+      console.info(JSON.stringify({
+        source: "tv_app_api",
+        event: "audio_source_candidate_exchange_completed",
+        candidateType: summarizeIceCandidate(candidate),
+        remoteCandidateCount: exchange.candidates.length,
+      }));
+      return tvApiJson({
+        candidates: exchange.candidates.map((remoteCandidate) => ({
+          candidate: remoteCandidate,
+          sdpMid: typeof body?.sdpMid === "string" ? body.sdpMid : "0",
+          sdpMLineIndex: Number.isInteger(body?.sdpMLineIndex) ? body.sdpMLineIndex : 0,
+        })),
+      });
+    }
+
+    if (url.pathname === "/tv/api/audio/source/end") {
+      await tuyaWebRtcExchange(camera, config, tuyaToken, env, sessionId, "disconnect", {
+        mode: "webrtc",
+      }, null, linkId);
+      console.info(JSON.stringify({ source: "tv_app_api", event: "audio_source_ended", linkId }));
+      return tvApiJson({ ended: true });
+    }
+
+    return tvApiJson({ error: "not_found" }, 404);
+  } catch (error) {
+    console.info(JSON.stringify({
+      source: "tv_app_api",
+      event: "audio_source_request_failed",
+      endpoint: url.pathname.split("/").at(-1),
+      stage: error?.safeStage || "unknown",
+      reason: error?.safeReason || "failed",
+    }));
+    return tvApiJson({ error: "audio_source_unavailable" }, 502);
+  }
 }
 
 function tvApiJson(body, status = 200) {
@@ -2204,6 +2506,293 @@ function parseMediaSections(sdp) {
   return { lines, sections };
 }
 
+function repairTuyaSdpLineBreaks(sdp) {
+  const normalized = String(sdp || "").replace(/\r\n?/g, "\n");
+  let repairedBoundaries = 0;
+  const separated = normalized.replace(
+    /((?:c=IN IP4|c=IN IP6)\s+[^\n]*?)(?=m=(?:audio|video)\s)/gi,
+    (match, connection) => {
+      repairedBoundaries++;
+      return `${connection}\n`;
+    },
+  );
+  const lines = separated.split("\n").filter((line) => line.trim() !== "");
+  return {
+    sdp: lines.join("\r\n") + "\r\n",
+    repairedBoundaries,
+  };
+}
+
+function splitSdpMediaBlocks(sdp) {
+  const parsed = parseMediaSections(sdp);
+  const sessionEnd = parsed.sections[0]?.lineIndex ?? parsed.lines.length;
+  const blocks = parsed.sections.map((section, index) => {
+    const end = parsed.sections[index + 1]?.lineIndex ?? parsed.lines.length;
+    return {
+      kind: section.kind,
+      port: section.port,
+      mid: section.mid,
+      lineIndex: section.lineIndex,
+      lines: parsed.lines.slice(section.lineIndex, end).filter((line) => line.trim() !== ""),
+    };
+  });
+  return { session: parsed.lines.slice(0, sessionEnd), blocks };
+}
+
+function sdpPayloadFormats(block) {
+  const fields = block?.lines?.[0]?.slice(2).trim().split(/\s+/) || [];
+  return fields.slice(3);
+}
+
+function sdpPayloadCodec(block, payloadType) {
+  for (const line of block?.lines || []) {
+    const match = new RegExp(`^a=rtpmap:${payloadType}\\s+([^/\\s]+)`, "i").exec(line);
+    if (match) return match[1].toLowerCase();
+  }
+  const staticCodecs = { "0": "pcmu", "8": "pcma", "9": "g722", "13": "cn" };
+  return staticCodecs[payloadType] || null;
+}
+
+function commonSdpPayloads(answerBlock, offerBlock) {
+  const offerFormats = new Set(sdpPayloadFormats(offerBlock));
+  return sdpPayloadFormats(answerBlock).filter((payloadType) => {
+    if (!offerFormats.has(payloadType)) return false;
+    const answerCodec = sdpPayloadCodec(answerBlock, payloadType);
+    const offerCodec = sdpPayloadCodec(offerBlock, payloadType);
+    return !answerCodec || !offerCodec || answerCodec === offerCodec;
+  });
+}
+
+function matchingOfferPayloadLines(offerBlock, payloadType, type) {
+  const expression = new RegExp(`^a=${type}:${payloadType}(?:\\s|$)`, "i");
+  return offerBlock.lines.filter((line) => expression.test(line));
+}
+
+function sdpMediaDirection(block) {
+  return block.lines.find((line) => /^a=(sendrecv|sendonly|recvonly|inactive)$/i.test(line))
+    ?.slice(2).toLowerCase() || "sendrecv";
+}
+
+function answerMediaDirection(offerBlock, answerBlock) {
+  const offered = sdpMediaDirection(offerBlock);
+  const answered = sdpMediaDirection(answerBlock);
+  if (offered === "inactive" || answered === "inactive") return "inactive";
+  if (offered === "recvonly") return "sendonly";
+  if (offered === "sendonly") return "recvonly";
+  return answered;
+}
+
+function acceptedTuyaMediaBlock(answerBlock, offerBlock, payloadTypes) {
+  const offerFields = offerBlock.lines[0].slice(2).trim().split(/\s+/);
+  const answerFields = answerBlock.lines[0].slice(2).trim().split(/\s+/);
+  const midLine = offerBlock.lines.find((line) => /^a=mid:\S+/i.test(line));
+  const selected = new Set(payloadTypes);
+  const answerLines = answerBlock.lines.slice(1).filter((line) => {
+    if (/^a=mid:/i.test(line)) return false;
+    if (/^a=(sendrecv|sendonly|recvonly|inactive)$/i.test(line)) return false;
+    const payloadAttribute = /^a=(?:rtpmap|fmtp|rtcp-fb):(\d+)(?:\s|$)/i.exec(line);
+    return !payloadAttribute || selected.has(payloadAttribute[1]);
+  });
+  const connectionAndBandwidth = answerLines.filter((line) => /^(?:c=|b=|k=)/i.test(line));
+  const attributes = answerLines.filter((line) => !/^(?:c=|b=|k=)/i.test(line));
+  const additions = [];
+  for (const payloadType of payloadTypes) {
+    if (!attributes.some((line) => new RegExp(`^a=rtpmap:${payloadType}\\s`, "i").test(line))) {
+      additions.push(...matchingOfferPayloadLines(offerBlock, payloadType, "rtpmap"));
+    }
+    if (!attributes.some((line) => new RegExp(`^a=fmtp:${payloadType}\\s`, "i").test(line))) {
+      additions.push(...matchingOfferPayloadLines(offerBlock, payloadType, "fmtp"));
+    }
+  }
+  if (offerBlock.lines.some((line) => /^a=rtcp-mux$/i.test(line)) &&
+      !attributes.some((line) => /^a=rtcp-mux$/i.test(line))) {
+    attributes.push("a=rtcp-mux");
+  }
+  attributes.push("a=" + answerMediaDirection(offerBlock, answerBlock));
+  const mid = midLine ? [midLine] : [];
+  return [
+    `m=${offerFields[0]} ${answerFields[1]} ${offerFields[2]} ${payloadTypes.join(" ")}`,
+    ...connectionAndBandwidth,
+    ...mid,
+    ...attributes,
+    ...additions,
+  ];
+}
+
+function acceptedTuyaApplicationBlock(answerBlock, offerBlock) {
+  const offerFields = offerBlock.lines[0].slice(2).trim().split(/\s+/);
+  const answerFields = answerBlock.lines[0].slice(2).trim().split(/\s+/);
+  if (offerFields[0]?.toLowerCase() !== "application" || answerFields[0]?.toLowerCase() !== "application" ||
+      offerFields[2]?.toLowerCase() !== answerFields[2]?.toLowerCase()) {
+    return null;
+  }
+  const offerFormats = new Set(offerFields.slice(3));
+  const formats = answerFields.slice(3).filter((format) => offerFormats.has(format));
+  if (!formats.length) return null;
+
+  const lines = [...answerBlock.lines];
+  lines[0] = `m=application ${answerFields[1]} ${offerFields[2]} ${formats.join(" ")}`;
+  const offerMid = offerBlock.lines.find((line) => /^a=mid:\S+/i.test(line));
+  const answerMidIndex = lines.findIndex((line) => /^a=mid:\S+/i.test(line));
+  if (offerMid && answerMidIndex >= 0) {
+    lines[answerMidIndex] = offerMid;
+  } else if (offerMid) {
+    const connectionIndex = lines.findIndex((line) => /^c=/i.test(line));
+    lines.splice(connectionIndex >= 0 ? connectionIndex + 1 : 1, 0, offerMid);
+  }
+  return lines;
+}
+
+function rejectedTuyaMediaBlock(offerBlock, answerBlock = null) {
+  const fields = offerBlock.lines[0].slice(2).trim().split(/\s+/);
+  fields[1] = "0";
+  const connection = answerBlock?.lines.find((line) => /^c=/i.test(line)) ||
+    offerBlock.lines.find((line) => /^c=/i.test(line));
+  const mid = offerBlock.lines.find((line) => /^a=mid:\S+/i.test(line));
+  return [
+    `m=${fields.join(" ")}`,
+    ...(connection ? [connection] : []),
+    ...(mid ? [mid] : []),
+    "a=inactive",
+  ];
+}
+
+function inheritTuyaBundleTransport(answerBlockLines, answerParts, offerParts, offerBlock) {
+  const offerMid = offerBlock.mid;
+  if (!offerMid) return { lines: answerBlockLines, sourceMid: null, attributes: [] };
+
+  const offerBundleGroups = offerParts.session.flatMap((line) => {
+    const match = /^a=group:BUNDLE(?:\s+(.*))?$/i.exec(line);
+    return match ? [match[1] ? match[1].trim().split(/\s+/) : []] : [];
+  });
+  if (!offerBundleGroups.some((group) => group.includes(offerMid))) {
+    return { lines: answerBlockLines, sourceMid: null, attributes: [] };
+  }
+  const answerBundle = answerParts.session.flatMap((line) => {
+    const match = /^a=group:BUNDLE(?:\s+(.*))?$/i.exec(line);
+    return match ? [match[1] ? match[1].trim().split(/\s+/) : []] : [];
+  }).find((group) => group.includes(offerMid));
+  if (!answerBundle) return { lines: answerBlockLines, sourceMid: null, attributes: [] };
+
+  const transportNames = new Set(["ice-ufrag", "ice-pwd", "fingerprint", "setup", "ice-options"]);
+  const getName = (line) => /^a=([a-z0-9-]+)(?::|$)/i.exec(line)?.[1]?.toLowerCase();
+  const targetLines = [...answerParts.session, ...answerBlockLines];
+  const hasAttribute = (name) => targetLines.some((line) => getName(line) === name);
+  const requiredNames = ["ice-ufrag", "ice-pwd", "fingerprint", "setup"];
+  const missingRequired = requiredNames.filter((name) => !hasAttribute(name));
+  const missingOptional = ["ice-options"].filter((name) => !hasAttribute(name));
+  if (!missingRequired.length && !missingOptional.length) {
+    return { lines: answerBlockLines, sourceMid: null, attributes: [] };
+  }
+
+  const donor = answerParts.blocks.find((block) =>
+    block.port !== "0" && block.mid && answerBundle.includes(block.mid) &&
+    block.lines.some((line) => transportNames.has(getName(line))));
+  if (!donor) {
+    if (missingRequired.length) throw new Error("Tuya bundled answer is missing ICE/DTLS transport attributes");
+    return { lines: answerBlockLines, sourceMid: null, attributes: [] };
+  }
+
+  const wanted = new Set([...missingRequired, ...missingOptional]);
+  const inherited = donor.lines.filter((line) => wanted.has(getName(line)));
+  const inheritedNames = new Set(inherited.map(getName));
+  if (missingRequired.some((name) => !inheritedNames.has(name))) {
+    throw new Error("Tuya bundled answer transport section lacks ICE/DTLS attributes");
+  }
+  const output = [...answerBlockLines];
+  const midIndex = output.findIndex((line) => /^a=mid:/i.test(line));
+  output.splice(midIndex >= 0 ? midIndex + 1 : 1, 0, ...inherited);
+  return { lines: output, sourceMid: donor.mid, attributes: [...inheritedNames] };
+}
+
+function conformTuyaAnswerToOffer(answer, offer) {
+  const answerParts = splitSdpMediaBlocks(answer);
+  const offerParts = splitSdpMediaBlocks(offer);
+  if (!answerParts.blocks.some((block) => block.kind === "video" && block.port !== "0")) {
+    throw new Error("Tuya answer has no active video section");
+  }
+
+  const usedAnswers = new Set();
+  const rejectedMediaKinds = [];
+  const acceptedMediaCodecs = [];
+  const inheritedBundleTransports = [];
+  const orderedBlocks = [];
+  for (const offerBlock of offerParts.blocks) {
+    if (offerBlock.port === "0") {
+      orderedBlocks.push(rejectedTuyaMediaBlock(offerBlock));
+      rejectedMediaKinds.push(offerBlock.kind);
+      continue;
+    }
+    const answerIndex = answerParts.blocks.findIndex((candidate, index) =>
+      !usedAnswers.has(index) && candidate.kind === offerBlock.kind && candidate.port !== "0");
+    const answerBlock = answerIndex < 0 ? null : answerParts.blocks[answerIndex];
+    if (answerIndex >= 0) usedAnswers.add(answerIndex);
+    if (offerBlock.kind === "application") {
+      const applicationLines = answerBlock ? acceptedTuyaApplicationBlock(answerBlock, offerBlock) : null;
+      if (!applicationLines) {
+        orderedBlocks.push(rejectedTuyaMediaBlock(offerBlock, answerBlock));
+        rejectedMediaKinds.push(offerBlock.kind);
+        continue;
+      }
+      const inheritedTransport = inheritTuyaBundleTransport(applicationLines, answerParts, offerParts, offerBlock);
+      orderedBlocks.push(inheritedTransport.lines);
+      if (inheritedTransport.attributes.length) {
+        inheritedBundleTransports.push({
+          targetMid: offerBlock.mid,
+          sourceMid: inheritedTransport.sourceMid,
+          attributes: inheritedTransport.attributes,
+        });
+      }
+      continue;
+    }
+    const payloadTypes = answerBlock ? commonSdpPayloads(answerBlock, offerBlock) : [];
+    if (!answerBlock || !payloadTypes.length) {
+      if (offerBlock.kind === "video") {
+        throw new Error("Tuya answer has no video codec offered by the TV");
+      }
+      orderedBlocks.push(rejectedTuyaMediaBlock(offerBlock, answerBlock));
+      rejectedMediaKinds.push(offerBlock.kind);
+      continue;
+    }
+    const acceptedBlock = acceptedTuyaMediaBlock(answerBlock, offerBlock, payloadTypes);
+    const inheritedTransport = inheritTuyaBundleTransport(acceptedBlock, answerParts, offerParts, offerBlock);
+    orderedBlocks.push(inheritedTransport.lines);
+    if (inheritedTransport.attributes.length) {
+      inheritedBundleTransports.push({
+        targetMid: offerBlock.mid,
+        sourceMid: inheritedTransport.sourceMid,
+        attributes: inheritedTransport.attributes,
+      });
+    }
+    acceptedMediaCodecs.push({
+      kind: offerBlock.kind,
+      codecs: [...new Set(payloadTypes.map((payloadType) =>
+        sdpPayloadCodec(answerBlock, payloadType) || sdpPayloadCodec(offerBlock, payloadType) || "unknown"))],
+    });
+  }
+
+  const session = answerParts.session.filter((line) => !/^a=group:BUNDLE(?:\s|$)/i.test(line));
+  const offerBundle = offerParts.session.find((line) => /^a=group:BUNDLE(?:\s|$)/i.test(line));
+  const acceptedMids = orderedBlocks.flatMap((lines) => {
+    if (/^m=\S+\s+0(?:\/|\s)/i.test(lines[0])) return [];
+    const mid = lines.find((line) => /^a=mid:(\S+)/i.test(line))?.match(/^a=mid:(\S+)/i)?.[1];
+    return mid ? [mid] : [];
+  });
+  // Keep a one-mid BUNDLE group too. Tizen's RTCPeerConnection rejects an
+  // answer that drops the offer's BUNDLE tag even when video is the only m-line.
+  if (offerBundle && acceptedMids.length > 0) session.push(`a=group:BUNDLE ${acceptedMids.join(" ")}`);
+  const answerMediaOrder = answerParts.blocks.map((block) => block.kind);
+  const tvMediaOrder = offerParts.blocks.map((block) => block.kind);
+  return {
+    sdp: [...session, ...orderedBlocks.flat()].join("\r\n") + "\r\n",
+    answerMediaOrder,
+    tvMediaOrder,
+    rejectedMediaKinds,
+    acceptedMediaCodecs,
+    inheritedBundleTransports,
+  };
+}
+
 function addPcmuForTuya(sdp) {
   const parsed = parseMediaSections(sdp);
   const audio = parsed.sections.find((section) => section.kind === "audio");
@@ -2475,6 +3064,18 @@ function tuyaLinkIdForSession(sessionId) {
   return String(numericId).padStart(8, "0");
 }
 
+async function tuyaAudioSourceLinkIdForStream(streamId, videoSessionId) {
+  // The separate audio relay is a second Tuya MQTT client for the same camera
+  // stream. Tuya requires each client to have a unique link_id, so derive a
+  // stable ID for this leg and explicitly avoid matching the video leg.
+  let audioLinkId = tuyaLinkIdForSession(await smartThingsSessionId(`audio-source:${streamId}`));
+  const videoLinkId = tuyaLinkIdForSession(videoSessionId);
+  if (audioLinkId === videoLinkId) {
+    audioLinkId = String((Number(audioLinkId) + 1) % 100_000_000).padStart(8, "0");
+  }
+  return audioLinkId;
+}
+
 async function tuyaWebRtcExchange(camera, webRtcConfig, tuyaToken, env, sessionId, type, message, expectedType, linkId = "rme360") {
   const uid = await withTuyaDiagnosticStage("camera_uid", () => getTuyaCameraUid(camera, tuyaToken, env));
   const mqttConfig = await withTuyaDiagnosticStage("mqtt_access_config", () => tuyaRequest("POST", "/v1.0/open-hub/access/config", {
@@ -2691,6 +3292,57 @@ async function getTuyaWebRtcConfig(camera, accessToken, env) {
     throw new Error("Tuya did not return complete WebRTC camera settings");
   }
   return { ...result, moto_id: motoId, auth };
+}
+
+function summarizeTuyaAudioCapability(config) {
+  let skill = config?.skill ?? config?.p2p_config?.skill;
+  if (typeof skill === "string") {
+    try {
+      skill = JSON.parse(skill);
+    } catch {
+      return { present: true, parsed: false };
+    }
+  }
+  if (!skill || typeof skill !== "object" || Array.isArray(skill)) {
+    return { present: false };
+  }
+  const audioStreams = Array.isArray(skill.audios) ? skill.audios : [];
+  return {
+    present: true,
+    webrtcVersion: Number.isFinite(skill.webrtc) ? skill.webrtc : null,
+    audioStreamCount: audioStreams.length,
+    audioStreams: audioStreams.slice(0, 8).map((audio) => ({
+      codecType: Number.isFinite(audio?.codecType) ? audio.codecType : null,
+      channels: Number.isFinite(audio?.channels) ? audio.channels : null,
+      dataBit: Number.isFinite(audio?.dataBit) ? audio.dataBit : null,
+      sampleRate: Number.isFinite(audio?.sampleRate) ? audio.sampleRate : null,
+    })),
+  };
+}
+
+function summarizeTuyaVideoCapability(config) {
+  let skill = config?.skill ?? config?.p2p_config?.skill;
+  if (typeof skill === "string") {
+    try {
+      skill = JSON.parse(skill);
+    } catch {
+      return { present: true, parsed: false };
+    }
+  }
+  if (!skill || typeof skill !== "object" || Array.isArray(skill)) {
+    return { present: false };
+  }
+  const videoStreams = Array.isArray(skill.videos) ? skill.videos : [];
+  return {
+    present: true,
+    videoClarity: Number.isFinite(config?.video_clarity) ? config.video_clarity : null,
+    streams: videoStreams.slice(0, 8).map((video) => ({
+      streamType: Number.isFinite(video?.streamType) ? video.streamType : null,
+      width: Number.isFinite(video?.width) ? video.width : null,
+      height: Number.isFinite(video?.height) ? video.height : null,
+      codecType: Number.isFinite(video?.codecType) ? video.codecType : null,
+    })),
+  };
 }
 
 function parseTuyaMqttUrl(value) {

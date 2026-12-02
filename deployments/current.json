@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-11-29",
+  "as_of": "2026-12-02",
   "workers": [
     {
       "name": "realme-camera-bridge",
@@ -9,9 +9,18 @@
     },
     {
       "name": "realme-camera-tv",
-      "active_version": 4,
-      "main_module_sha256": "e275741a111f0ea8cf369f45de87280d9eadb11d5d6383db77835289399c9366"
+      "active_version": 25,
+      "main_module_sha256": "fa612cb872f37df3388d147d4ba47bcc44bc6f20e7f2af255c278c7c6c39d8eb",
+      "rollback_version": 24
+    },
+    {
+      "name": "realme-camera-events",
+      "active_version_id": "cba2d970-1b27-45d1-ba26-42b13bc73624",
+      "url": "https://realme-camera-events.hemanthgamasu000.workers.dev",
+      "queue_backend": "sqlite_durable_object",
+      "active_version": 9
     }
   ],
-  "tizen_app_version": "0.1.7"
+  "tizen_app_version": "0.1.64",
+  "tizen_notifier_app_version": "1.2.11"
 }

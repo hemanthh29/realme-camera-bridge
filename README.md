@@ -13,6 +13,7 @@ See ARCHITECTURE.md for the service layout and streaming behavior. REFERENCES.md
 | SmartThings mobile | Tuya WebRTC | Working on the restored bridge configuration. |
 | SmartThings built-in viewer on Samsung BU8000 | Tuya WebRTC | Working in the latest user-reported check after restoring the bridge. Earlier attempts buffered; the exact cause was not isolated. |
 | Standalone Home CCTV Tizen app on Samsung BU8000 | Tuya WebRTC | Working. Both cameras played in the combined Home CCTV view and in individual camera views in the latest user test. |
+| Tizen motion alert overlay | Tuya Message Service → dedicated events Worker → separate Tizen Notifier | After the queue and notifier fix, the TV app logged one real motion alert accepted 1.19 seconds after Tuya's event timestamp. The earlier KV path measured 25.71 seconds. |
 
 These results are from the tested realme 360 camera and Samsung BU8000. Other camera models and TV models are unverified.
 
@@ -21,9 +22,10 @@ These results are from the tested realme 360 camera and Samsung BU8000. Other ca
 | Cloudflare Worker | Version | Purpose |
 | --- | --- | --- |
 | realme-camera-bridge | 92 active; 87 retained as rollback | Google Home and SmartThings. Version 92 is an exact code and binding clone of version 87. |
-| realme-camera-tv | 4 active | Pairing, camera list, and Tuya WebRTC signaling for the standalone TV app. |
+| realme-camera-tv | 25 active; 24 retained as rollback | Pairing, camera list, and Tuya WebRTC signaling for the standalone TV app. |
+| realme-camera-events | 9 active | Separate Worker with a SQLite Durable Object queue that acknowledges displayed alerts and deletes expired events. |
 
-The current source files are kept separate: worker/index.js is the Google Home and SmartThings Worker; tv-worker/index.js is the TV Worker; tv-app/ is the Tizen application. The source for each Worker matches its currently deployed Cloudflare version.
+The current source files are kept separate: worker/index.js is the Google Home and SmartThings Worker; tv-worker/index.js is the live-view TV Worker; events-worker/index.js is the alert queue Worker. The Tizen notifier is a separate app from the Home CCTV player. Motion alerts do not open a camera stream or change the stream workers.
 
 ## Streaming behavior and future work
 
@@ -47,8 +49,11 @@ Other Tuya-backed cameras may work if their linked cloud project exposes the dev
 
 - worker/index.js — Google Home and SmartThings Worker source.
 - tv-worker/index.js — standalone TV Worker source.
+- events-worker/index.js — separate motion-alert queue Worker source.
+- tools/tuya-motion-events/ — Tuya queue consumer and systemd service for the always-on OCI VM.
+- The Tizen notifier source is maintained in [realme-camera-tv-notifier](https://github.com/hemanthh29/realme-camera-tv-notifier); it is separate from the Home CCTV player app.
 - tv-app/ — Samsung Tizen live-view app.
-- wrangler.jsonc and wrangler.tv.jsonc — separate Cloudflare deployment configurations.
+- wrangler.jsonc, wrangler.tv.jsonc, and wrangler.events.jsonc — separate Cloudflare deployment configurations.
 - scripts/ — build, deploy, and package helpers.
 - ARCHITECTURE.md — service design and current behavior.
 - CONTRIBUTING.md — development and deployment workflow.
@@ -81,6 +86,12 @@ Deploy the standalone TV Worker:
 
 ~~~sh
 REALME_CAMERA_WRANGLER_CONFIG=wrangler.tv.jsonc python3 scripts/deploy-cloudflare.py
+~~~
+
+Deploy the separate motion-events Worker:
+
+~~~sh
+REALME_CAMERA_WRANGLER_CONFIG=wrangler.events.jsonc python3 scripts/deploy-cloudflare.py
 ~~~
 
 Review the selected Worker and source before deploying. Never commit API tokens, camera configuration, OAuth secrets, pairing codes, or Samsung signing certificates.

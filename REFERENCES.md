@@ -45,6 +45,9 @@ The partner OAuth scope used for account linking is camera_access. callback_acce
 - [Tuya camera live-stream allocation](https://developer.tuya.com/en/docs/cloud/19b50885a2?id=Kag2d0i8bjfh3)
 - [Tuya WebRTC signaling](https://developer.tuya.com/en/docs/iot/webrtc?id=Kacsd4x2hl0se)
 - [Tuya RTSP allocation](https://developer.tuya.com/en/docs/iot/rtsp?id=Kacsdjcqllyql) — consulted during the earlier RTSP investigation; the current SmartThings and Tizen paths use WebRTC signaling.
+- [Tuya Message Service](https://developer.tuya.com/en/docs/iot/manage-messages?id=Ka49p7loog3ze) — production event subscriptions and message delivery.
+- [Tuya camera event types](https://developer.tuya.com/en/docs/cloud/camera-open-capabilities?id=Kbxdoa8zjorhj) — camera alarm and event payloads.
+- [Official Tuya Python Pulsar SDK sample](https://github.com/tuya/tuya-pulsar-sdk-python) — production endpoint, topic, subscription, authentication, and message decryption examples.
 - [Apple HLS playlist and segment overview](https://developer.apple.com/documentation/http-live-streaming/example-playlists-for-http-live-streaming)
 - [Low-Latency HLS requirements](https://developer.apple.com/documentation/http-live-streaming/enabling-low-latency-http-live-streaming-hls)
 
